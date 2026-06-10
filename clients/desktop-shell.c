@@ -740,34 +740,41 @@ panel_create(struct desktop *desktop, struct output *output)
 static cairo_surface_t *
 load_icon_or_fallback(const char *icon)
 {
-	cairo_surface_t *surface = cairo_image_surface_create_from_png(icon);
+	cairo_surface_t *surface;
 	cairo_status_t status;
 	cairo_t *cr;
 
-	status = cairo_surface_status(surface);
-	if (status == CAIRO_STATUS_SUCCESS)
-		return surface;
+	if (icon) {
+		surface = cairo_image_surface_create_from_png(icon);
+		status = cairo_surface_status(surface);
+		if (status == CAIRO_STATUS_SUCCESS)
+			return surface;
 
-	cairo_surface_destroy(surface);
-	fprintf(stderr, "ERROR loading icon from file '%s', error: '%s'\n",
-		icon, cairo_status_to_string(status));
+		cairo_surface_destroy(surface);
+		fprintf(stderr, "WARNING loading icon from file '%s', error: '%s'; using fallback\n",
+			icon, cairo_status_to_string(status));
+	}
 
-	/* draw fallback icon */
 	surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
-					     20, 20);
+					     24, 24);
 	cr = cairo_create(surface);
 
-	cairo_set_source_rgba(cr, 0.8, 0.8, 0.8, 1);
+	cairo_set_source_rgba(cr, 0.12, 0.17, 0.20, 1);
 	cairo_paint(cr);
 
-	cairo_set_source_rgba(cr, 0, 0, 0, 1);
+	cairo_set_source_rgba(cr, 0.20, 0.43, 0.62, 1);
+	cairo_rectangle(cr, 2, 3, 20, 16);
+	cairo_fill(cr);
+
+	cairo_set_source_rgba(cr, 0.93, 0.96, 0.97, 1);
+	cairo_set_line_width(cr, 2);
 	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-	cairo_rectangle(cr, 0, 0, 20, 20);
-	cairo_move_to(cr, 4, 4);
-	cairo_line_to(cr, 16, 16);
-	cairo_move_to(cr, 4, 16);
-	cairo_line_to(cr, 16, 4);
+	cairo_move_to(cr, 6, 8);
+	cairo_line_to(cr, 10, 12);
+	cairo_line_to(cr, 6, 16);
 	cairo_stroke(cr);
+	cairo_rectangle(cr, 12, 15, 6, 2);
+	cairo_fill(cr);
 
 	cairo_destroy(cr);
 
@@ -1458,9 +1465,9 @@ background_draw(struct widget *widget, void *data)
 			}
 
 			cairo_set_source(cr, pattern);
-			cairo_pattern_destroy (pattern);
+			cairo_paint(cr);
+			cairo_pattern_destroy(pattern);
 			cairo_surface_destroy(image);
-				cairo_mask(cr, pattern);
 			}
 
 			if (background->desktop_icons_enabled)
@@ -2122,14 +2129,11 @@ panel_add_launchers(struct panel *panel, struct desktop *desktop)
 	}
 
 	if (count == 0) {
-		char *name = file_name_with_datadir("terminal.png");
-
 		/* add default launcher */
 		panel_add_launcher(panel,
-				   name,
+				   NULL,
 				   BINDIR "/weston-terminal",
 				   "Terminal");
-		free(name);
 	}
 }
 
