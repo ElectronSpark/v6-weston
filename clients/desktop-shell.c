@@ -34,9 +34,12 @@
 #include <math.h>
 #include <cairo.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <linux/input.h>
 #include <libgen.h>
 #include <ctype.h>
+#include <dirent.h>
+#include <limits.h>
 #include <time.h>
 #include <assert.h>
 
@@ -59,6 +62,35 @@
 
 #define DEFAULT_CLOCK_FORMAT CLOCK_FORMAT_MINUTES
 #define DEFAULT_SPACING 10
+#define XV6_DESKTOP_DIR "/root/desktop"
+#define XV6_DESKTOP_ICON_MAX 128
+#define XV6_DESKTOP_ICON_W 80
+#define XV6_DESKTOP_ICON_H 92
+#define XV6_DESKTOP_ICON_PAD_X 28
+#define XV6_DESKTOP_ICON_PAD_Y 36
+#define XV6_DESKTOP_ICON_STEP_X 112
+#define XV6_DESKTOP_ICON_STEP_Y 116
+
+enum desktop_icon_kind {
+	DESKTOP_ICON_FILE,
+	DESKTOP_ICON_EXEC,
+	DESKTOP_ICON_SHORTCUT,
+	DESKTOP_ICON_DIR,
+};
+
+struct desktop_icon {
+	char name[96];
+	char path[PATH_MAX];
+	char exec_path[PATH_MAX];
+	char exec_arg[PATH_MAX];
+	enum desktop_icon_kind kind;
+	int x;
+	int y;
+	int w;
+	int h;
+	char icon_char;
+	uint32_t icon_color;
+};
 
 enum clock_format {
 	CLOCK_FORMAT_MINUTES,
@@ -76,6 +108,7 @@ struct desktop {
 	struct wl_list outputs;
 
 	int want_panel;
+	bool want_background;
 	enum weston_desktop_shell_panel_position panel_position;
 	enum clock_format clock_format;
 
@@ -126,6 +159,14 @@ struct background {
 	char *image;
 	int type;
 	uint32_t color;
+	bool desktop_icons_enabled;
+	int icon_count;
+	int selected_icon;
+	int pointer_x;
+	int pointer_y;
+	uint32_t last_click_time;
+	int last_click_icon;
+	struct desktop_icon icons[XV6_DESKTOP_ICON_MAX];
 };
 
 struct output {
@@ -793,12 +834,518 @@ static const struct wl_buffer_listener buffer_listener = {
 	buffer_release
 };
 
+static const char *
+xv6_desktop_base_name(const char *path)
+{
+	const char *slash = path ? strrchr(path, '/') : NULL;
+
+	return slash ? slash + 1 : (path ? path : "");
+}
+
+static bool
+xv6_desktop_has_suffix(const char *name, const char *suffix)
+{
+	size_t ln, ls;
+
+	if (!name || !suffix)
+		return false;
+	ln = strlen(name);
+	ls = strlen(suffix);
+	return ln >= ls && strcmp(name + ln - ls, suffix) == 0;
+}
+
+static void
+xv6_desktop_copy_text(char *dst, size_t dst_sz, const char *src)
+{
+	size_t i = 0;
+
+	if (!dst_sz)
+		return;
+	if (!src)
+		src = "";
+	while (i + 1 < dst_sz && src[i]) {
+		dst[i] = src[i];
+		i++;
+	}
+	dst[i] = '\0';
+}
+
+static void
+xv6_desktop_trim_line(char *s)
+{
+	size_t n;
+
+	if (!s)
+		return;
+	while (*s == ' ' || *s == '\t')
+		memmove(s, s + 1, strlen(s));
+	n = strlen(s);
+	while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' ||
+			 s[n - 1] == ' ' || s[n - 1] == '\t'))
+		s[--n] = '\0';
+}
+
+static void
+xv6_desktop_path_join(char *out, size_t out_sz, const char *dir,
+		      const char *name)
+{
+	if (!dir || strcmp(dir, "/") == 0)
+		snprintf(out, out_sz, "/%s", name ? name : "");
+	else
+		snprintf(out, out_sz, "%s/%s", dir, name ? name : "");
+}
+
+static void
+xv6_desktop_strip_suffix(char *name)
+{
+	size_t n = strlen(name);
+
+	if (n > 8 && strcmp(name + n - 8, ".desktop") == 0)
+		name[n - 8] = '\0';
+}
+
+static uint32_t
+xv6_desktop_parse_color(const char *s, uint32_t fallback)
+{
+	unsigned long v;
+	char *end = NULL;
+
+	if (!s || !*s)
+		return fallback;
+	v = strtoul(s, &end, 0);
+	return end && end != s ? (uint32_t)v : fallback;
+}
+
+static int
+xv6_desktop_parse_exec_line(const char *exec_cmd, char *exec_path,
+			    size_t exec_path_sz, char *exec_arg,
+			    size_t exec_arg_sz)
+{
+	char tmp[320];
+	char *s;
+	char *arg;
+
+	xv6_desktop_copy_text(tmp, sizeof(tmp), exec_cmd);
+	xv6_desktop_trim_line(tmp);
+	s = tmp;
+	while (*s == ' ' || *s == '\t')
+		s++;
+	if (!*s)
+		return -1;
+	arg = s;
+	while (*arg && *arg != ' ' && *arg != '\t')
+		arg++;
+	if (*arg) {
+		*arg++ = '\0';
+		while (*arg == ' ' || *arg == '\t')
+			arg++;
+	}
+	xv6_desktop_copy_text(exec_path, exec_path_sz, s);
+	xv6_desktop_copy_text(exec_arg, exec_arg_sz, arg);
+	return exec_path[0] ? 0 : -1;
+}
+
+static void
+xv6_desktop_load_shortcut(struct desktop_icon *icon)
+{
+	FILE *fp = fopen(icon->path, "r");
+	char line[320];
+	char exec_cmd[256] = "";
+	char arg_cmd[256] = "";
+
+	icon->kind = DESKTOP_ICON_SHORTCUT;
+	xv6_desktop_strip_suffix(icon->name);
+	if (!fp)
+		return;
+	while (fgets(line, sizeof(line), fp)) {
+		char *s = line;
+
+		while (*s == ' ' || *s == '\t')
+			s++;
+		if (strncmp(s, "Name=", 5) == 0) {
+			xv6_desktop_copy_text(icon->name, sizeof(icon->name), s + 5);
+			xv6_desktop_trim_line(icon->name);
+		} else if (strncmp(s, "Exec=", 5) == 0) {
+			xv6_desktop_copy_text(exec_cmd, sizeof(exec_cmd), s + 5);
+			xv6_desktop_trim_line(exec_cmd);
+		} else if (strncmp(s, "Arg=", 4) == 0) {
+			xv6_desktop_copy_text(arg_cmd, sizeof(arg_cmd), s + 4);
+			xv6_desktop_trim_line(arg_cmd);
+		} else if (strncmp(s, "IconChar=", 9) == 0) {
+			char ch[16];
+
+			xv6_desktop_copy_text(ch, sizeof(ch), s + 9);
+			xv6_desktop_trim_line(ch);
+			icon->icon_char = ch[0];
+		} else if (strncmp(s, "IconColor=", 10) == 0) {
+			char color[32];
+
+			xv6_desktop_copy_text(color, sizeof(color), s + 10);
+			xv6_desktop_trim_line(color);
+			icon->icon_color = xv6_desktop_parse_color(color, icon->icon_color);
+		}
+	}
+	fclose(fp);
+	if (exec_cmd[0]) {
+		xv6_desktop_parse_exec_line(exec_cmd, icon->exec_path,
+					    sizeof(icon->exec_path),
+					    icon->exec_arg,
+					    sizeof(icon->exec_arg));
+		if (!icon->exec_arg[0] && arg_cmd[0])
+			xv6_desktop_copy_text(icon->exec_arg,
+					      sizeof(icon->exec_arg), arg_cmd);
+	}
+}
+
+static int
+xv6_desktop_icon_cmp(const void *a, const void *b)
+{
+	const struct desktop_icon *ia = a;
+	const struct desktop_icon *ib = b;
+
+	return strcmp(ia->name, ib->name);
+}
+
+static void
+xv6_desktop_load_icons(struct background *background)
+{
+	DIR *dir;
+	struct dirent *de;
+
+	background->icon_count = 0;
+	background->selected_icon = -1;
+	background->last_click_icon = -1;
+	dir = opendir(XV6_DESKTOP_DIR);
+	if (!dir) {
+		fprintf(stderr, "weston-desktop-shell: cannot open %s: %s\n",
+			XV6_DESKTOP_DIR, strerror(errno));
+		return;
+	}
+
+	while ((de = readdir(dir)) &&
+	       background->icon_count < XV6_DESKTOP_ICON_MAX) {
+		struct desktop_icon *icon;
+		struct stat st;
+
+		if (strcmp(de->d_name, ".") == 0 ||
+		    strcmp(de->d_name, "..") == 0)
+			continue;
+
+		icon = &background->icons[background->icon_count];
+		memset(icon, 0, sizeof(*icon));
+		xv6_desktop_copy_text(icon->name, sizeof(icon->name), de->d_name);
+		xv6_desktop_path_join(icon->path, sizeof(icon->path),
+				      XV6_DESKTOP_DIR, de->d_name);
+		if (stat(icon->path, &st) != 0)
+			continue;
+		if (S_ISDIR(st.st_mode)) {
+			icon->kind = DESKTOP_ICON_DIR;
+		} else if (xv6_desktop_has_suffix(icon->name, ".desktop")) {
+			xv6_desktop_load_shortcut(icon);
+		} else if (st.st_mode & 0111) {
+			icon->kind = DESKTOP_ICON_EXEC;
+			xv6_desktop_copy_text(icon->exec_path,
+					      sizeof(icon->exec_path),
+					      icon->path);
+		} else {
+			icon->kind = DESKTOP_ICON_FILE;
+		}
+		background->icon_count++;
+	}
+	closedir(dir);
+	qsort(background->icons, background->icon_count,
+	      sizeof(background->icons[0]), xv6_desktop_icon_cmp);
+	fprintf(stderr, "weston-desktop-shell: loaded %d desktop entries from %s\n",
+		background->icon_count, XV6_DESKTOP_DIR);
+}
+
+static void
+xv6_desktop_layout_icons(struct background *background,
+			 const struct rectangle *allocation)
+{
+	int cols;
+
+	cols = (allocation->width - XV6_DESKTOP_ICON_PAD_X * 2) /
+	       XV6_DESKTOP_ICON_STEP_X;
+	if (cols < 1)
+		cols = 1;
+
+	for (int i = 0; i < background->icon_count; i++) {
+		int col = i % cols;
+		int row = i / cols;
+
+		background->icons[i].x = allocation->x +
+			XV6_DESKTOP_ICON_PAD_X + col * XV6_DESKTOP_ICON_STEP_X;
+		background->icons[i].y = allocation->y +
+			XV6_DESKTOP_ICON_PAD_Y + row * XV6_DESKTOP_ICON_STEP_Y;
+		background->icons[i].w = XV6_DESKTOP_ICON_W;
+		background->icons[i].h = XV6_DESKTOP_ICON_H;
+	}
+}
+
+static void
+xv6_desktop_draw_label(cairo_t *cr, const char *name, double cx, double y)
+{
+	char line[16];
+	int len = 0;
+	int row = 0;
+
+	cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
+			       CAIRO_FONT_WEIGHT_NORMAL);
+	cairo_set_font_size(cr, 13.0);
+
+	for (const char *s = name; *s && row < 2; s++) {
+		if (len == 11 || *s == ' ') {
+			cairo_text_extents_t extents;
+
+			line[len] = '\0';
+			cairo_text_extents(cr, line, &extents);
+			cairo_move_to(cr, cx - extents.width / 2.0,
+				      y + row * 16.0);
+			cairo_set_source_rgba(cr, 0, 0, 0, 0.65);
+			cairo_text_path(cr, line);
+			cairo_set_line_width(cr, 2.0);
+			cairo_stroke_preserve(cr);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.95);
+			cairo_fill(cr);
+			row++;
+			len = 0;
+			if (*s == ' ')
+				continue;
+		}
+		if (len < (int)sizeof(line) - 1)
+			line[len++] = *s;
+	}
+
+	if (row < 2 && len > 0) {
+		cairo_text_extents_t extents;
+
+		line[len] = '\0';
+		cairo_text_extents(cr, line, &extents);
+		cairo_move_to(cr, cx - extents.width / 2.0, y + row * 16.0);
+		cairo_set_source_rgba(cr, 0, 0, 0, 0.65);
+		cairo_text_path(cr, line);
+		cairo_set_line_width(cr, 2.0);
+		cairo_stroke_preserve(cr);
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.95);
+		cairo_fill(cr);
+	}
+}
+
+static void
+xv6_desktop_draw_icon_body(cairo_t *cr, const struct desktop_icon *icon,
+			   double x, double y)
+{
+	uint32_t color = icon->icon_color;
+	double r, g, b;
+
+	if (!color) {
+		if (icon->kind == DESKTOP_ICON_DIR)
+			color = 0xffdbb35a;
+		else if (icon->kind == DESKTOP_ICON_SHORTCUT)
+			color = 0xff5cb4d9;
+		else if (icon->kind == DESKTOP_ICON_EXEC)
+			color = 0xff6ea63d;
+		else
+			color = 0xffe9eef2;
+	}
+
+	r = ((color >> 16) & 0xff) / 255.0;
+	g = ((color >> 8) & 0xff) / 255.0;
+	b = (color & 0xff) / 255.0;
+
+	cairo_save(cr);
+	cairo_translate(cr, x, y);
+	cairo_set_source_rgba(cr, 0.12, 0.16, 0.18, 0.80);
+	rounded_rect(cr, 0, 8, 48, 48, 5);
+	cairo_fill(cr);
+
+	if (icon->kind == DESKTOP_ICON_DIR) {
+		cairo_set_source_rgba(cr, 0.91, 0.77, 0.43, 1.0);
+		rounded_rect(cr, 5, 1, 25, 12, 3);
+		cairo_fill(cr);
+	}
+
+	cairo_set_source_rgba(cr, r, g, b, 1.0);
+	rounded_rect(cr, 4, 10, 40, 36, 4);
+	cairo_fill(cr);
+
+	if (icon->kind == DESKTOP_ICON_SHORTCUT) {
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+		cairo_rectangle(cr, 30, 31, 10, 3);
+		cairo_rectangle(cr, 37, 24, 3, 10);
+		cairo_fill(cr);
+	}
+
+	if (icon->icon_char) {
+		char label[2] = { icon->icon_char, 0 };
+		cairo_text_extents_t extents;
+
+		cairo_select_font_face(cr, "sans-serif",
+				       CAIRO_FONT_SLANT_NORMAL,
+				       CAIRO_FONT_WEIGHT_BOLD);
+		cairo_set_font_size(cr, 24.0);
+		cairo_text_extents(cr, label, &extents);
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.96);
+		cairo_move_to(cr, 24 - extents.width / 2.0,
+			      33 + extents.height / 2.0);
+		cairo_show_text(cr, label);
+	}
+	cairo_restore(cr);
+}
+
+static void
+xv6_desktop_draw_icons(cairo_t *cr, struct background *background,
+		       const struct rectangle *allocation)
+{
+	xv6_desktop_layout_icons(background, allocation);
+
+	for (int i = 0; i < background->icon_count; i++) {
+		struct desktop_icon *icon = &background->icons[i];
+		double ix = icon->x + 16;
+		double iy = icon->y + 3;
+
+		if (i == background->selected_icon) {
+			cairo_set_source_rgba(cr, 0.31, 0.62, 0.91, 0.38);
+			rounded_rect(cr, icon->x - 6, icon->y - 8,
+				     icon->x + XV6_DESKTOP_ICON_W + 6,
+				     icon->y + XV6_DESKTOP_ICON_H + 4, 5);
+			cairo_fill(cr);
+		}
+		xv6_desktop_draw_icon_body(cr, icon, ix, iy);
+		xv6_desktop_draw_label(cr, icon->name,
+				       icon->x + XV6_DESKTOP_ICON_W / 2.0,
+				       icon->y + 68.0);
+	}
+
+	if (background->icon_count == 0) {
+		cairo_select_font_face(cr, "sans-serif",
+				       CAIRO_FONT_SLANT_NORMAL,
+				       CAIRO_FONT_WEIGHT_NORMAL);
+		cairo_set_font_size(cr, 22.0);
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.95);
+		cairo_move_to(cr, allocation->x + 32, allocation->y + 48);
+		cairo_show_text(cr, XV6_DESKTOP_DIR);
+		cairo_set_font_size(cr, 14.0);
+		cairo_set_source_rgba(cr, 0.90, 0.94, 0.96, 0.90);
+		cairo_move_to(cr, allocation->x + 34, allocation->y + 82);
+		cairo_show_text(cr, "No desktop entries");
+	}
+}
+
+static int
+xv6_desktop_icon_at(struct background *background, int x, int y)
+{
+	for (int i = 0; i < background->icon_count; i++) {
+		struct desktop_icon *icon = &background->icons[i];
+
+		if (x >= icon->x && x < icon->x + icon->w &&
+		    y >= icon->y && y < icon->y + icon->h)
+			return i;
+	}
+	return -1;
+}
+
+static void
+xv6_desktop_launch_icon(const struct desktop_icon *icon)
+{
+	const char *path = icon->exec_path[0] ? icon->exec_path : icon->path;
+	const char *arg = icon->exec_arg[0] ? icon->exec_arg : NULL;
+	pid_t pid;
+
+	if (icon->kind == DESKTOP_ICON_FILE)
+		return;
+	if (icon->kind == DESKTOP_ICON_DIR) {
+		path = "/bin/filemgr";
+		arg = icon->path;
+	}
+
+	pid = fork();
+	if (pid < 0)
+		return;
+	if (pid == 0) {
+		int logfd;
+
+		setpgid(0, 0);
+		logfd = open("/tmp/weston-desktop-shell-app.log",
+			     O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (logfd >= 0) {
+			dup2(logfd, 1);
+			dup2(logfd, 2);
+			close(logfd);
+		}
+		if (arg)
+			execl(path, xv6_desktop_base_name(path), arg, NULL);
+		else
+			execl(path, xv6_desktop_base_name(path), NULL);
+		_exit(127);
+	}
+	waitpid(pid, NULL, WNOHANG);
+}
+
+static int
+background_enter_handler(struct widget *widget, struct input *input,
+			 float x, float y, void *data)
+{
+	struct background *background = data;
+
+	(void)widget;
+	(void)input;
+	background->pointer_x = (int)x;
+	background->pointer_y = (int)y;
+	return CURSOR_LEFT_PTR;
+}
+
+static int
+background_motion_handler(struct widget *widget, struct input *input,
+			  uint32_t time, float x, float y, void *data)
+{
+	struct background *background = data;
+
+	(void)widget;
+	(void)input;
+	(void)time;
+	background->pointer_x = (int)x;
+	background->pointer_y = (int)y;
+	return CURSOR_LEFT_PTR;
+}
+
+static void
+background_button_handler(struct widget *widget, struct input *input,
+			  uint32_t time, uint32_t button,
+			  enum wl_pointer_button_state state, void *data)
+{
+	struct background *background = data;
+	int idx;
+
+	(void)input;
+	if (!background->desktop_icons_enabled || button != BTN_LEFT ||
+	    state != WL_POINTER_BUTTON_STATE_RELEASED)
+		return;
+
+	idx = xv6_desktop_icon_at(background, background->pointer_x,
+				  background->pointer_y);
+	if (idx < 0)
+		return;
+
+	if (idx == background->selected_icon &&
+	    idx == background->last_click_icon &&
+	    time - background->last_click_time < 500)
+		xv6_desktop_launch_icon(&background->icons[idx]);
+
+	background->selected_icon = idx;
+	background->last_click_icon = idx;
+	background->last_click_time = time;
+	widget_schedule_redraw(widget);
+}
+
 static void
 background_draw(struct widget *widget, void *data)
 {
 	struct background *background = data;
 
-	if (!background->image && background->color) {
+	if (!background->desktop_icons_enabled &&
+	    !background->image && background->color) {
 		struct display *display = window_get_display(background->window);
 		struct wp_single_pixel_buffer_manager_v1 *sp_manager;
 		struct wl_surface *wl_surface;
@@ -864,7 +1411,7 @@ background_draw(struct widget *widget, void *data)
 			free(name);
 		}
 
-		if (image && background->type != -1) {
+			if (image && background->type != -1) {
 			im_w = cairo_image_surface_get_width(image);
 			im_h = cairo_image_surface_get_height(image);
 			sx = im_w / allocation.width;
@@ -913,11 +1460,15 @@ background_draw(struct widget *widget, void *data)
 			cairo_set_source(cr, pattern);
 			cairo_pattern_destroy (pattern);
 			cairo_surface_destroy(image);
-			cairo_mask(cr, pattern);
-		}
+				cairo_mask(cr, pattern);
+			}
 
-		cairo_destroy(cr);
-		cairo_surface_destroy(surface);
+			if (background->desktop_icons_enabled)
+				xv6_desktop_draw_icons(cr, background,
+						       &allocation);
+
+			cairo_destroy(cr);
+			cairo_surface_destroy(surface);
 	}
 
 	background->painted = 1;
@@ -945,7 +1496,8 @@ background_configure(void *data,
 		return;
 	}
 
-	if (!background->image && background->color) {
+	if (!background->desktop_icons_enabled &&
+	    !background->image && background->color) {
 		widget_set_use_cairo(background->widget, 0);
 		widget_set_viewport_destination(background->widget, width, height);
 		width = 1;
@@ -1238,7 +1790,14 @@ background_create(struct desktop *desktop, struct output *output)
 	background->widget = window_add_widget(background->window, background);
 	window_set_user_data(background->window, background);
 	widget_set_redraw_handler(background->widget, background_draw);
+	widget_set_enter_handler(background->widget, background_enter_handler);
+	widget_set_motion_handler(background->widget, background_motion_handler);
+	widget_set_button_handler(background->widget, background_button_handler);
 	widget_set_transparent(background->widget, 0);
+	background->desktop_icons_enabled = true;
+	background->selected_icon = -1;
+	background->last_click_icon = -1;
+	xv6_desktop_load_icons(background);
 
 	s = weston_config_get_section(desktop->config, "shell", NULL, NULL);
 	weston_config_section_get_string(s, "background-image",
@@ -1409,10 +1968,12 @@ output_init(struct output *output, struct desktop *desktop)
 					       output->output, surface);
 	}
 
-	output->background = background_create(desktop, output);
-	surface = window_get_wl_surface(output->background->window);
-	weston_desktop_shell_set_background(desktop->shell,
-					    output->output, surface);
+	if (desktop->want_background) {
+		output->background = background_create(desktop, output);
+		surface = window_get_wl_surface(output->background->window);
+		weston_desktop_shell_set_background(desktop->shell,
+						    output->output, surface);
+	}
 }
 
 static void
@@ -1632,6 +2193,8 @@ int main(int argc, char *argv[])
 	desktop.config = weston_config_parse(config_file);
 	s = weston_config_get_section(desktop.config, "shell", NULL, NULL);
 	weston_config_section_get_bool(s, "locking", &desktop.locking, true);
+	weston_config_section_get_bool(s, "background-client",
+				       &desktop.want_background, true);
 	parse_panel_position(&desktop, s);
 	parse_clock_format(&desktop, s);
 
