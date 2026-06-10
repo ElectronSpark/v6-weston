@@ -1623,7 +1623,7 @@ unset_maximized(struct shell_surface *shsurf)
 	}
 }
 
-static void
+static void __attribute__((unused))
 set_minimized(struct weston_surface *surface)
 {
 	struct shell_surface *shsurf;
@@ -2467,11 +2467,13 @@ static void
 desktop_surface_minimized_requested(struct weston_desktop_surface *desktop_surface,
 				    void *shell)
 {
-	struct weston_surface *surface =
-		weston_desktop_surface_get_surface(desktop_surface);
-
-	 /* apply compositor's own minimization logic (hide) */
-	set_minimized(surface);
+	/*
+	 * xv6's Weston panel does not yet expose a task list, so moving a
+	 * surface to minimized_layer makes it unreachable in the default
+	 * desktop session. Keep minimize requests visible until the panel can
+	 * advertise and restore hidden toplevels.
+	 */
+	weston_log("desktop-shell: ignoring minimize request until task list is available\n");
 }
 
 static void
