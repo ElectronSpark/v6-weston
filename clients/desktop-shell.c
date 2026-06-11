@@ -106,6 +106,7 @@ struct desktop {
 	struct unlock_dialog *unlock_dialog;
 	struct task unlock_task;
 	struct wl_list outputs;
+	struct wl_list task_list;
 
 	int want_panel;
 	bool want_background;
@@ -136,15 +137,24 @@ struct panel {
 	struct surface base;
 
 	struct output *owner;
+	struct desktop *desktop;
 
 	struct window *window;
 	struct widget *widget;
 	struct wl_list launcher_list;
 	struct panel_clock *clock;
 	int painted;
+	int task_x, task_y, task_width, task_height;
 	enum weston_desktop_shell_panel_position panel_position;
 	enum clock_format clock_format;
 	uint32_t color;
+};
+
+struct panel_task {
+	uint32_t id;
+	char *title;
+	bool active;
+	struct wl_list link;
 };
 
 struct background {
@@ -335,6 +345,135 @@ set_hex_color(cairo_t *cr, uint32_t color)
 			      ((color >> 24) & 0xff) / 255.0);
 }
 
+static struct panel_task *
+desktop_find_task(struct desktop *desktop, uint32_t id)
+{
+	struct panel_task *task;
+
+	wl_list_for_each(task, &desktop->task_list, link) {
+		if (task->id == id)
+			return task;
+	}
+
+	return NULL;
+}
+
+static void
+desktop_schedule_panels(struct desktop *desktop)
+{
+	struct output *output;
+
+	wl_list_for_each(output, &desktop->outputs, link) {
+		if (output->panel)
+			widget_schedule_redraw(output->panel->widget);
+	}
+}
+
+static int
+panel_task_count(struct desktop *desktop)
+{
+	struct panel_task *task;
+	int count = 0;
+
+	wl_list_for_each(task, &desktop->task_list, link)
+		count++;
+
+	return count;
+}
+
+static int
+panel_task_width(struct panel *panel, int count)
+{
+	int width;
+
+	if (count <= 0 || panel->task_width <= 0)
+		return 0;
+
+	width = panel->task_width / count;
+	if (width > 150)
+		width = 150;
+	if (width < 72)
+		width = 72;
+
+	return width;
+}
+
+static struct panel_task *
+panel_task_at(struct panel *panel, float x, float y)
+{
+	struct panel_task *task;
+	int count = panel_task_count(panel->desktop);
+	int width = panel_task_width(panel, count);
+	int index;
+	int i = 0;
+
+	if (width <= 0)
+		return NULL;
+	if (x < panel->task_x || y < panel->task_y ||
+	    y >= panel->task_y + panel->task_height)
+		return NULL;
+
+	index = (x - panel->task_x) / width;
+	wl_list_for_each(task, &panel->desktop->task_list, link) {
+		if (i == index && x < panel->task_x + (i + 1) * width)
+			return task;
+		i++;
+	}
+
+	return NULL;
+}
+
+static void
+panel_draw_tasks(struct panel *panel, cairo_t *cr)
+{
+	struct panel_task *task;
+	int count = panel_task_count(panel->desktop);
+	int width = panel_task_width(panel, count);
+	int x = panel->task_x;
+
+	if (width <= 0)
+		return;
+
+	cairo_save(cr);
+	cairo_rectangle(cr, panel->task_x, panel->task_y,
+			panel->task_width, panel->task_height);
+	cairo_clip(cr);
+	cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
+			       CAIRO_FONT_WEIGHT_NORMAL);
+	cairo_set_font_size(cr, 12);
+
+	wl_list_for_each(task, &panel->desktop->task_list, link) {
+		int text_x = x + 10;
+		int text_y = panel->task_y + panel->task_height / 2 + 4;
+
+		if (x >= panel->task_x + panel->task_width)
+			break;
+
+		if (task->active)
+			cairo_set_source_rgba(cr, 0.26, 0.47, 0.64, 0.95);
+		else
+			cairo_set_source_rgba(cr, 0.16, 0.19, 0.22, 0.88);
+		cairo_rectangle(cr, x + 3, panel->task_y + 4,
+				width - 6, panel->task_height - 8);
+		cairo_fill(cr);
+
+		cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, task->active ? 1.0 : 0.82);
+		cairo_rectangle(cr, x + 8, panel->task_y + 4,
+				width - 16, panel->task_height - 8);
+		cairo_clip(cr);
+		cairo_move_to(cr, text_x, text_y);
+		cairo_show_text(cr, task->title ? task->title : "Window");
+		cairo_reset_clip(cr);
+		cairo_rectangle(cr, panel->task_x, panel->task_y,
+				panel->task_width, panel->task_height);
+		cairo_clip(cr);
+
+		x += width;
+	}
+
+	cairo_restore(cr);
+}
+
 static void
 panel_redraw_handler(struct widget *widget, void *data)
 {
@@ -346,6 +485,7 @@ panel_redraw_handler(struct widget *widget, void *data)
 	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
 	set_hex_color(cr, panel->color);
 	cairo_paint(cr);
+	panel_draw_tasks(panel, cr);
 
 	cairo_destroy(cr);
 	surface = window_get_surface(panel->window);
@@ -390,6 +530,40 @@ panel_launcher_button_handler(struct widget *widget,
 	if (state == WL_POINTER_BUTTON_STATE_RELEASED)
 		panel_launcher_activate(launcher);
 
+}
+
+static void
+panel_button_handler(struct widget *widget, struct input *input, uint32_t time,
+		     uint32_t button, enum wl_pointer_button_state state,
+		     void *data)
+{
+	struct panel *panel = data;
+	struct panel_task *task;
+	int32_t x, y;
+
+	if (state != WL_POINTER_BUTTON_STATE_RELEASED)
+		return;
+
+	input_get_position(input, &x, &y);
+	task = panel_task_at(panel, x, y);
+	if (task)
+		weston_desktop_shell_activate_task(panel->desktop->shell,
+						  task->id);
+}
+
+static int
+panel_motion_handler(struct widget *widget, struct input *input,
+		     uint32_t time, float x, float y, void *data)
+{
+	struct panel *panel = data;
+	struct panel_task *task = panel_task_at(panel, x, y);
+
+	if (task)
+		widget_set_tooltip(widget, task->title, x, y);
+	else
+		widget_destroy_tooltip(widget);
+
+	return CURSOR_LEFT_PTR;
 }
 
 static void
@@ -607,6 +781,11 @@ panel_resize_handler(struct widget *widget,
 		first_pad_h = first_pad_w = 0;
 	}
 
+	panel->task_x = x + (horizontal ? DEFAULT_SPACING / 2 : 0);
+	panel->task_y = y + (horizontal ? 0 : DEFAULT_SPACING / 2);
+	panel->task_width = 0;
+	panel->task_height = 0;
+
 	if (panel->clock_format == CLOCK_FORMAT_SECONDS)
 		w = 170;
 	else /* CLOCK_FORMAT_MINUTES and 24H versions */
@@ -616,6 +795,18 @@ panel_resize_handler(struct widget *widget,
 		x = width - w;
 	else
 		y = height - (h = DEFAULT_SPACING * 3);
+
+	if (horizontal) {
+		panel->task_width = x - panel->task_x - DEFAULT_SPACING / 2;
+		panel->task_height = height;
+	} else {
+		panel->task_width = width;
+		panel->task_height = y - panel->task_y - DEFAULT_SPACING / 2;
+	}
+	if (panel->task_width < 0)
+		panel->task_width = 0;
+	if (panel->task_height < 0)
+		panel->task_height = 0;
 
 	if (panel->clock)
 		widget_set_allocation(panel->clock->widget,
@@ -712,6 +903,7 @@ panel_create(struct desktop *desktop, struct output *output)
 	panel = xzalloc(sizeof *panel);
 
 	panel->owner = output;
+	panel->desktop = desktop;
 	panel->base.configure = panel_configure;
 	panel->window = window_create_custom(desktop->display);
 	panel->widget = window_add_widget(panel->window, panel);
@@ -722,6 +914,8 @@ panel_create(struct desktop *desktop, struct output *output)
 
 	widget_set_redraw_handler(panel->widget, panel_redraw_handler);
 	widget_set_resize_handler(panel->widget, panel_resize_handler);
+	widget_set_button_handler(panel->widget, panel_button_handler);
+	widget_set_motion_handler(panel->widget, panel_motion_handler);
 
 	panel->panel_position = desktop->panel_position;
 	panel->clock_format = desktop->clock_format;
@@ -1767,10 +1961,63 @@ desktop_shell_grab_cursor(void *data,
 	}
 }
 
+static void
+desktop_shell_task_added(void *data,
+			 struct weston_desktop_shell *desktop_shell,
+			 uint32_t id, const char *title)
+{
+	struct desktop *desktop = data;
+	struct panel_task *task = desktop_find_task(desktop, id);
+
+	if (!task) {
+		task = xzalloc(sizeof *task);
+		task->id = id;
+		wl_list_insert(desktop->task_list.prev, &task->link);
+	}
+
+	free(task->title);
+	task->title = xstrdup(title && title[0] ? title : "Window");
+	desktop_schedule_panels(desktop);
+}
+
+static void
+desktop_shell_task_removed(void *data,
+			   struct weston_desktop_shell *desktop_shell,
+			   uint32_t id)
+{
+	struct desktop *desktop = data;
+	struct panel_task *task = desktop_find_task(desktop, id);
+
+	if (!task)
+		return;
+
+	wl_list_remove(&task->link);
+	free(task->title);
+	free(task);
+	desktop_schedule_panels(desktop);
+}
+
+static void
+desktop_shell_task_activated(void *data,
+			     struct weston_desktop_shell *desktop_shell,
+			     uint32_t id)
+{
+	struct desktop *desktop = data;
+	struct panel_task *task;
+
+	wl_list_for_each(task, &desktop->task_list, link)
+		task->active = task->id == id;
+
+	desktop_schedule_panels(desktop);
+}
+
 static const struct weston_desktop_shell_listener listener = {
 	desktop_shell_configure,
 	desktop_shell_prepare_lock_surface,
-	desktop_shell_grab_cursor
+	desktop_shell_grab_cursor,
+	desktop_shell_task_added,
+	desktop_shell_task_removed,
+	desktop_shell_task_activated
 };
 
 static void
@@ -2192,6 +2439,7 @@ int main(int argc, char *argv[])
 
 	desktop.unlock_task.run = unlock_dialog_finish;
 	wl_list_init(&desktop.outputs);
+	wl_list_init(&desktop.task_list);
 
 	config_file = weston_config_get_name_from_env();
 	desktop.config = weston_config_parse(config_file);

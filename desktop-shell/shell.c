@@ -136,10 +136,112 @@ get_default_view(struct weston_surface *surface)
 	return container_of(surface->views.next, struct weston_view, surface_link);
 }
 
+static const char *
+shell_surface_task_title(struct shell_surface *shsurf)
+{
+	const char *title;
+
+	if (!shsurf->desktop_surface)
+		return "Window";
+
+	title = weston_desktop_surface_get_title(shsurf->desktop_surface);
+	if (title && title[0])
+		return title;
+
+	title = weston_desktop_surface_get_app_id(shsurf->desktop_surface);
+	if (title && title[0])
+		return title;
+
+	return "Window";
+}
+
+static bool
+shell_surface_has_task(struct shell_surface *shsurf)
+{
+	struct weston_surface *surface;
+
+	if (!shsurf || !shsurf->desktop_surface)
+		return false;
+	if (weston_desktop_surface_get_parent(shsurf->desktop_surface))
+		return false;
+
+	surface = weston_desktop_surface_get_surface(shsurf->desktop_surface);
+	return weston_surface_is_mapped(surface);
+}
+
+static void
+shell_surface_task_remove(struct shell_surface *shsurf)
+{
+	struct desktop_shell *shell;
+
+	if (!shsurf->task_announced)
+		return;
+
+	shell = shsurf->shell;
+	if (shell->child.desktop_shell)
+		weston_desktop_shell_send_task_removed(shell->child.desktop_shell,
+						       shsurf->task_id);
+	shsurf->task_announced = false;
+	free(shsurf->task_title);
+	shsurf->task_title = NULL;
+}
+
+static void
+shell_surface_task_update(struct shell_surface *shsurf)
+{
+	struct desktop_shell *shell;
+	const char *title;
+
+	if (!shell_surface_has_task(shsurf)) {
+		shell_surface_task_remove(shsurf);
+		return;
+	}
+
+	shell = shsurf->shell;
+	title = shell_surface_task_title(shsurf);
+	if (!shsurf->task_announced) {
+		if (shell->child.desktop_shell)
+			weston_desktop_shell_send_task_added(shell->child.desktop_shell,
+							    shsurf->task_id,
+							    title);
+		shsurf->task_announced = true;
+		free(shsurf->task_title);
+		shsurf->task_title = strdup(title);
+		return;
+	}
+
+	if (!shsurf->task_title || strcmp(shsurf->task_title, title) != 0) {
+		if (shell->child.desktop_shell) {
+			weston_desktop_shell_send_task_removed(shell->child.desktop_shell,
+							       shsurf->task_id);
+			weston_desktop_shell_send_task_added(shell->child.desktop_shell,
+							    shsurf->task_id,
+							    title);
+		}
+		free(shsurf->task_title);
+		shsurf->task_title = strdup(title);
+	}
+}
+
+static struct shell_surface *
+shell_surface_from_task_id(struct desktop_shell *shell, uint32_t id)
+{
+	struct shell_surface *shsurf;
+
+	wl_list_for_each(shsurf, &shell->shsurf_list, link) {
+		if (shsurf->task_id == id && shell_surface_has_task(shsurf))
+			return shsurf;
+	}
+
+	return NULL;
+}
+
 static void
 desktop_shell_destroy_surface(struct shell_surface *shsurf)
 {
 	struct shell_surface *shsurf_child, *tmp;
+
+	shell_surface_task_remove(shsurf);
 
 	if (shsurf->fullscreen.black_view)
 		weston_shell_utils_curtain_destroy(shsurf->fullscreen.black_view);
@@ -161,6 +263,7 @@ desktop_shell_destroy_surface(struct shell_surface *shsurf)
 		shsurf->output_destroy_listener.notify = NULL;
 	}
 
+	free(shsurf->task_title);
 	free(shsurf);
 }
 
@@ -1468,8 +1571,13 @@ shell_surface_deactivate(struct shell_surface *shsurf)
 static void
 shell_surface_activate(struct shell_surface *shsurf)
 {
-	if (shsurf->focus_count++ == 0)
+	if (shsurf->focus_count++ == 0) {
 		sync_surface_activated_state(shsurf);
+		if (shsurf->task_announced && shsurf->shell->child.desktop_shell)
+			weston_desktop_shell_send_task_activated(
+				shsurf->shell->child.desktop_shell,
+				shsurf->task_id);
+	}
 }
 
 /* The surface will be inserted into the list immediately after the link
@@ -1623,7 +1731,7 @@ unset_maximized(struct shell_surface *shsurf)
 	}
 }
 
-static void __attribute__((unused))
+static void
 set_minimized(struct weston_surface *surface)
 {
 	struct shell_surface *shsurf;
@@ -1644,8 +1752,22 @@ set_minimized(struct weston_surface *surface)
 
 	drop_focus_state(shsurf->shell, current_ws, view->surface);
 	surface_keyboard_focus_lost(surface);
+	if (shsurf->focus_count > 0) {
+		struct weston_seat *seat;
+
+		shsurf->focus_count = 0;
+		sync_surface_activated_state(shsurf);
+		wl_list_for_each(seat, &surface->compositor->seat_list, link) {
+			struct shell_seat *shseat = get_shell_seat(seat);
+			if (shseat && shseat->focused_surface == surface)
+				shseat->focused_surface = NULL;
+		}
+	}
 
 	shell_surface_update_child_surface_layers(shsurf);
+	if (shsurf->task_announced && shsurf->shell->child.desktop_shell)
+		weston_desktop_shell_send_task_activated(
+			shsurf->shell->child.desktop_shell, 0);
 }
 
 
@@ -1958,6 +2080,9 @@ desktop_surface_added(struct weston_desktop_surface *desktop_surface,
 	shsurf->desktop_surface = desktop_surface;
 	shsurf->view = view;
 	shsurf->fullscreen.black_view = NULL;
+	shsurf->task_id = ++shsurf->shell->next_task_id;
+	if (shsurf->task_id == 0)
+		shsurf->task_id = ++shsurf->shell->next_task_id;
 
 	shell_surface_set_output(
 		shsurf, weston_shell_utils_get_default_output(shsurf->shell->compositor));
@@ -2009,6 +2134,8 @@ desktop_surface_removed(struct weston_desktop_surface *desktop_surface,
 		weston_shell_utils_curtain_destroy(shsurf->fullscreen.black_view);
 		shsurf->fullscreen.black_view = NULL;
 	}
+
+	shell_surface_task_remove(shsurf);
 
 	weston_surface_set_label_func(surface, NULL);
 	weston_desktop_surface_set_user_data(shsurf->desktop_surface, NULL);
@@ -2116,6 +2243,7 @@ map(struct desktop_shell *shell, struct shell_surface *shsurf)
 
 	/* Surface stacking order, see also activate(). */
 	shell_surface_update_layer(shsurf);
+	shell_surface_task_update(shsurf);
 
 	if (shsurf->state.maximized) {
 		struct weston_output *w_output = NULL;
@@ -2181,6 +2309,9 @@ desktop_surface_committed(struct weston_desktop_surface *desktop_surface,
 		weston_desktop_surface_get_fullscreen(desktop_surface);
 	shsurf->state.maximized =
 		weston_desktop_surface_get_maximized(desktop_surface);
+
+	if (weston_surface_is_mapped(surface))
+		shell_surface_task_update(shsurf);
 
 	if (!weston_surface_is_mapped(surface)) {
 		map(shell, shsurf);
@@ -2467,13 +2598,10 @@ static void
 desktop_surface_minimized_requested(struct weston_desktop_surface *desktop_surface,
 				    void *shell)
 {
-	/*
-	 * xv6's Weston panel does not yet expose a task list, so moving a
-	 * surface to minimized_layer makes it unreachable in the default
-	 * desktop session. Keep minimize requests visible until the panel can
-	 * advertise and restore hidden toplevels.
-	 */
-	weston_log("desktop-shell: ignoring minimize request until task list is available\n");
+	struct weston_surface *surface =
+		weston_desktop_surface_get_surface(desktop_surface);
+
+	set_minimized(surface);
 }
 
 static void
@@ -2982,6 +3110,29 @@ desktop_shell_set_panel_position(struct wl_client *client,
 	shell->panel_position = position;
 }
 
+static void
+desktop_shell_activate_task(struct wl_client *client,
+			    struct wl_resource *resource,
+			    uint32_t id)
+{
+	struct desktop_shell *shell = wl_resource_get_user_data(resource);
+	struct shell_surface *shsurf;
+	struct weston_seat *seat;
+
+	shsurf = shell_surface_from_task_id(shell, id);
+	if (!shsurf)
+		return;
+
+	if (shsurf->focus_count > 0) {
+		set_minimized(weston_desktop_surface_get_surface(
+			shsurf->desktop_surface));
+		return;
+	}
+
+	wl_list_for_each(seat, &shell->compositor->seat_list, link)
+		activate(shell, shsurf->view, seat, WESTON_ACTIVATE_FLAG_CONFIGURE);
+}
+
 static const struct weston_desktop_shell_interface desktop_shell_implementation = {
 	desktop_shell_set_background,
 	desktop_shell_set_panel,
@@ -2989,7 +3140,8 @@ static const struct weston_desktop_shell_interface desktop_shell_implementation 
 	desktop_shell_unlock,
 	desktop_shell_set_grab_surface,
 	desktop_shell_desktop_ready,
-	desktop_shell_set_panel_position
+	desktop_shell_set_panel_position,
+	desktop_shell_activate_task
 };
 
 static void
@@ -4083,6 +4235,26 @@ unbind_desktop_shell(struct wl_resource *resource)
 }
 
 static void
+desktop_shell_send_existing_tasks(struct desktop_shell *shell)
+{
+	struct shell_surface *shsurf;
+
+	if (!shell->child.desktop_shell)
+		return;
+
+	wl_list_for_each(shsurf, &shell->shsurf_list, link) {
+		if (!shell_surface_has_task(shsurf))
+			continue;
+		weston_desktop_shell_send_task_added(shell->child.desktop_shell,
+						    shsurf->task_id,
+						    shell_surface_task_title(shsurf));
+		shsurf->task_announced = true;
+		free(shsurf->task_title);
+		shsurf->task_title = strdup(shell_surface_task_title(shsurf));
+	}
+}
+
+static void
 bind_desktop_shell(struct wl_client *client,
 		   void *data, uint32_t version, uint32_t id)
 {
@@ -4097,6 +4269,7 @@ bind_desktop_shell(struct wl_client *client,
 					       &desktop_shell_implementation,
 					       shell, unbind_desktop_shell);
 		shell->child.desktop_shell = resource;
+		desktop_shell_send_existing_tasks(shell);
 		return;
 	}
 
