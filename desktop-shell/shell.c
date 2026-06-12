@@ -2045,6 +2045,73 @@ get_shell_surface(struct weston_surface *surface)
  * libweston-desktop
  */
 
+static bool
+xv6_cmdline_token_enabled(const char *token)
+{
+	const char *cmdline = getenv("XV6_KERNEL_CMDLINE");
+	size_t len;
+	const char *p;
+
+	if (!cmdline || !token || !token[0])
+		return false;
+
+	len = strlen(token);
+	p = cmdline;
+	while ((p = strstr(p, token)) != NULL) {
+		char before = p == cmdline ? ' ' : p[-1];
+		char after = p[len];
+
+		if ((before == ' ' || before == '\t' || before == '\n') &&
+		    (after == '\0' || after == ' ' || after == '\t' ||
+		     after == '\n' || after == '=')) {
+			if (after == '=' && p[len + 1] == '0')
+				return false;
+			return true;
+		}
+		p += len;
+	}
+
+	return false;
+}
+
+static bool
+xv6_host_chromium_surface_trace_enabled(void)
+{
+	static int cached = -1;
+
+	if (cached < 0)
+		cached = xv6_cmdline_token_enabled("host_chromium_surface_trace");
+	return cached != 0;
+}
+
+static void
+xv6_log_desktop_surface_state(const char *event,
+			      struct weston_desktop_surface *desktop_surface)
+{
+	struct weston_surface *surface;
+	struct weston_geometry geometry;
+	const char *title;
+	const char *app_id;
+
+	if (!xv6_host_chromium_surface_trace_enabled())
+		return;
+
+	surface = weston_desktop_surface_get_surface(desktop_surface);
+	geometry = weston_desktop_surface_get_geometry(desktop_surface);
+	title = weston_desktop_surface_get_title(desktop_surface);
+	app_id = weston_desktop_surface_get_app_id(desktop_surface);
+	weston_log("[xv6-chromium-surface] %s pid=%d mapped=%d content=%d "
+		   "size=%dx%d geometry=%d,%d %dx%d app_id=%s title=%s\n",
+		   event,
+		   weston_desktop_surface_get_pid(desktop_surface),
+		   weston_surface_is_mapped(surface),
+		   weston_surface_has_content(surface),
+		   surface->width, surface->height,
+		   geometry.x, geometry.y, geometry.width, geometry.height,
+		   app_id ? app_id : "(null)",
+		   title ? title : "(null)");
+}
+
 static void
 desktop_surface_added(struct weston_desktop_surface *desktop_surface,
 		      void *shell)
@@ -2103,6 +2170,7 @@ desktop_surface_added(struct weston_desktop_surface *desktop_surface,
 	wl_list_insert(&shsurf->shell->shsurf_list, &shsurf->link);
 
 	weston_desktop_surface_set_user_data(desktop_surface, shsurf);
+	xv6_log_desktop_surface_state("added", desktop_surface);
 }
 
 static void
@@ -2117,6 +2185,8 @@ desktop_surface_removed(struct weston_desktop_surface *desktop_surface,
 
 	if (!shsurf)
 		return;
+
+	xv6_log_desktop_surface_state("removed", desktop_surface);
 
 	wl_list_for_each(seat, &shsurf->shell->compositor->seat_list, link) {
 		struct shell_seat *shseat = get_shell_seat(seat);
@@ -2240,6 +2310,7 @@ map(struct desktop_shell *shell, struct shell_surface *shsurf)
 
 	/* XXX: don't map without a buffer! */
 	weston_surface_map(surface);
+	xv6_log_desktop_surface_state("mapped", shsurf->desktop_surface);
 
 	/* Surface stacking order, see also activate(). */
 	shell_surface_update_layer(shsurf);
@@ -2299,6 +2370,7 @@ desktop_surface_committed(struct weston_desktop_surface *desktop_surface,
 	}
 
 	if (surface->width == 0) {
+		xv6_log_desktop_surface_state("commit-zero-width", desktop_surface);
 		return;
 	}
 
@@ -2312,6 +2384,8 @@ desktop_surface_committed(struct weston_desktop_surface *desktop_surface,
 
 	if (weston_surface_is_mapped(surface))
 		shell_surface_task_update(shsurf);
+
+	xv6_log_desktop_surface_state("committed", desktop_surface);
 
 	if (!weston_surface_is_mapped(surface)) {
 		map(shell, shsurf);
