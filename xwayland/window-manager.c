@@ -2273,6 +2273,7 @@ weston_wm_window_close(struct weston_wm_window *window, xcb_timestamp_t time)
 	xcb_client_message_event_t client_message;
 
 	if (window->delete_window) {
+		memset(&client_message, 0, sizeof(client_message));
 		client_message.response_type = XCB_CLIENT_MESSAGE;
 		client_message.format = 32;
 		client_message.window = window->id;
@@ -2287,6 +2288,8 @@ weston_wm_window_close(struct weston_wm_window *window, xcb_timestamp_t time)
 	} else {
 		xcb_kill_client(window->wm->conn, window->id);
 	}
+
+	xcb_flush(window->wm->conn);
 }
 
 #define DOUBLE_CLICK_PERIOD 250

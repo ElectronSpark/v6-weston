@@ -70,17 +70,34 @@
 #define XV6_DESKTOP_ICON_PAD_Y 36
 #define XV6_DESKTOP_ICON_STEP_X 112
 #define XV6_DESKTOP_ICON_STEP_Y 116
+#ifndef ARRAY_LENGTH
+#define ARRAY_LENGTH(a) (sizeof(a) / sizeof((a)[0]))
+#endif
 
 enum desktop_icon_kind {
 	DESKTOP_ICON_FILE,
 	DESKTOP_ICON_EXEC,
 	DESKTOP_ICON_SHORTCUT,
 	DESKTOP_ICON_DIR,
+	DESKTOP_ICON_TERMINAL,
+	DESKTOP_ICON_FILEMGR,
+	DESKTOP_ICON_BROWSER,
+	DESKTOP_ICON_PYTHON,
+	DESKTOP_ICON_EDITOR,
+	DESKTOP_ICON_GAME,
+	DESKTOP_ICON_GL,
+	DESKTOP_ICON_X11,
+	DESKTOP_ICON_GTK,
+	DESKTOP_ICON_TEXT,
+	DESKTOP_ICON_IMAGE,
+	DESKTOP_ICON_ARCHIVE,
+	DESKTOP_ICON_MEDIA,
 };
 
 struct desktop_icon {
 	char name[96];
 	char path[PATH_MAX];
+	char target_path[PATH_MAX];
 	char exec_path[PATH_MAX];
 	char exec_arg[PATH_MAX];
 	enum desktop_icon_kind kind;
@@ -223,6 +240,72 @@ struct unlock_dialog {
 static void
 panel_add_launchers(struct panel *panel, struct desktop *desktop);
 
+#define XV6_DESKTOP_CHILD_MAX 64
+
+struct xv6_desktop_child {
+	pid_t pid;
+	char name[96];
+	char path[PATH_MAX];
+};
+
+static struct xv6_desktop_child xv6_desktop_children[XV6_DESKTOP_CHILD_MAX];
+
+static void
+xv6_desktop_note_child(pid_t pid, const char *name, const char *path)
+{
+	struct xv6_desktop_child *slot = NULL;
+
+	if (pid <= 0)
+		return;
+
+	for (int i = 0; i < XV6_DESKTOP_CHILD_MAX; i++) {
+		if (xv6_desktop_children[i].pid == pid) {
+			slot = &xv6_desktop_children[i];
+			break;
+		}
+		if (!slot && xv6_desktop_children[i].pid == 0)
+			slot = &xv6_desktop_children[i];
+	}
+	if (!slot)
+		slot = &xv6_desktop_children[0];
+
+	slot->pid = pid;
+	snprintf(slot->name, sizeof(slot->name), "%s", name ? name : "");
+	snprintf(slot->path, sizeof(slot->path), "%s", path ? path : "");
+}
+
+static struct xv6_desktop_child *
+xv6_desktop_find_child(pid_t pid)
+{
+	for (int i = 0; i < XV6_DESKTOP_CHILD_MAX; i++) {
+		if (xv6_desktop_children[i].pid == pid)
+			return &xv6_desktop_children[i];
+	}
+	return NULL;
+}
+
+static void
+xv6_desktop_log_child_exit(pid_t pid, int status)
+{
+	struct xv6_desktop_child *child = xv6_desktop_find_child(pid);
+	const char *name = child ? child->name : "";
+	const char *path = child ? child->path : "";
+
+	if (WIFEXITED(status)) {
+		fprintf(stderr, "child %d exited status=%d name='%s' path='%s'\n",
+			pid, WEXITSTATUS(status), name, path);
+	} else if (WIFSIGNALED(status)) {
+		fprintf(stderr, "child %d killed signal=%d name='%s' path='%s'\n",
+			pid, WTERMSIG(status), name, path);
+	} else {
+		fprintf(stderr, "child %d changed status=0x%x name='%s' path='%s'\n",
+			pid, status, name, path);
+	}
+
+	if (child)
+		child->pid = 0;
+}
+
 static void
 sigchild_handler(int s)
 {
@@ -230,7 +313,7 @@ sigchild_handler(int s)
 	pid_t pid;
 
 	while (pid = waitpid(-1, &status, WNOHANG), pid > 0)
-		fprintf(stderr, "child %d exited\n", pid);
+		xv6_desktop_log_child_exit(pid, status);
 }
 
 static int
@@ -275,8 +358,10 @@ panel_launcher_activate(struct panel_launcher *widget)
 		return;
 	}
 
-	if (pid)
+	if (pid) {
+		xv6_desktop_note_child(pid, widget->displayname, widget->argp[0]);
 		return;
+	}
 
 	if (setsid() == -1)
 		exit(EXIT_FAILURE);
@@ -1055,6 +1140,43 @@ xv6_desktop_has_suffix(const char *name, const char *suffix)
 	return ln >= ls && strcmp(name + ln - ls, suffix) == 0;
 }
 
+static bool
+xv6_desktop_has_any_suffix(const char *name, const char *const *suffixes,
+			   size_t count)
+{
+	for (size_t i = 0; i < count; i++) {
+		if (xv6_desktop_has_suffix(name, suffixes[i]))
+			return true;
+	}
+	return false;
+}
+
+static bool
+xv6_desktop_contains_ci(const char *text, const char *needle)
+{
+	size_t nt;
+	size_t nn;
+
+	if (!text || !needle)
+		return false;
+	nt = strlen(text);
+	nn = strlen(needle);
+	if (nn == 0 || nt < nn)
+		return false;
+	for (size_t i = 0; i + nn <= nt; i++) {
+		size_t j;
+
+		for (j = 0; j < nn; j++) {
+			if (tolower((unsigned char)text[i + j]) !=
+			    tolower((unsigned char)needle[j]))
+				break;
+		}
+		if (j == nn)
+			return true;
+	}
+	return false;
+}
+
 static void
 xv6_desktop_copy_text(char *dst, size_t dst_sz, const char *src)
 {
@@ -1115,6 +1237,105 @@ xv6_desktop_parse_color(const char *s, uint32_t fallback)
 		return fallback;
 	v = strtoul(s, &end, 0);
 	return end && end != s ? (uint32_t)v : fallback;
+}
+
+static bool
+xv6_desktop_icon_is_file_like(enum desktop_icon_kind kind)
+{
+	return kind == DESKTOP_ICON_FILE ||
+	       kind == DESKTOP_ICON_TEXT ||
+	       kind == DESKTOP_ICON_IMAGE ||
+	       kind == DESKTOP_ICON_ARCHIVE ||
+	       kind == DESKTOP_ICON_MEDIA;
+}
+
+static enum desktop_icon_kind
+xv6_desktop_file_kind_from_name(const char *name)
+{
+	static const char *const text_suffixes[] = {
+		".txt", ".log", ".md", ".c", ".h", ".sh", ".ini", ".conf"
+	};
+	static const char *const image_suffixes[] = {
+		".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ppm", ".svg", ".ico"
+	};
+	static const char *const archive_suffixes[] = {
+		".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".7z"
+	};
+	static const char *const media_suffixes[] = {
+		".mp4", ".webm", ".mkv", ".mov", ".mp3", ".wav", ".ogg"
+	};
+
+	if (xv6_desktop_has_suffix(name, ".html") ||
+	    xv6_desktop_has_suffix(name, ".htm"))
+		return DESKTOP_ICON_BROWSER;
+	if (xv6_desktop_has_any_suffix(name, text_suffixes,
+				       ARRAY_LENGTH(text_suffixes)))
+		return DESKTOP_ICON_TEXT;
+	if (xv6_desktop_has_any_suffix(name, image_suffixes,
+				       ARRAY_LENGTH(image_suffixes)))
+		return DESKTOP_ICON_IMAGE;
+	if (xv6_desktop_has_any_suffix(name, archive_suffixes,
+				       ARRAY_LENGTH(archive_suffixes)))
+		return DESKTOP_ICON_ARCHIVE;
+	if (xv6_desktop_has_any_suffix(name, media_suffixes,
+				       ARRAY_LENGTH(media_suffixes)))
+		return DESKTOP_ICON_MEDIA;
+	return DESKTOP_ICON_FILE;
+}
+
+static void
+xv6_desktop_infer_icon_kind(struct desktop_icon *icon)
+{
+	const char *name = icon->name;
+	const char *target = icon->target_path[0] ? icon->target_path :
+		(icon->exec_path[0] ? icon->exec_path : icon->path);
+
+	if (icon->kind == DESKTOP_ICON_DIR)
+		return;
+
+	if (icon->kind == DESKTOP_ICON_FILE) {
+		icon->kind = xv6_desktop_file_kind_from_name(name);
+		return;
+	}
+
+	if (xv6_desktop_contains_ci(name, "terminal") ||
+	    xv6_desktop_contains_ci(target, "terminal"))
+		icon->kind = DESKTOP_ICON_TERMINAL;
+	else if (xv6_desktop_contains_ci(name, "files") ||
+		 xv6_desktop_contains_ci(name, "proc") ||
+		 xv6_desktop_contains_ci(name, "config") ||
+		 xv6_desktop_contains_ci(target, "filemgr") ||
+		 xv6_desktop_contains_ci(target, "xv6-open-files"))
+		icon->kind = DESKTOP_ICON_FILEMGR;
+	else if (xv6_desktop_contains_ci(name, "python") ||
+		 xv6_desktop_contains_ci(name, "idle") ||
+		 xv6_desktop_contains_ci(target, "python") ||
+		 xv6_desktop_contains_ci(target, "idle"))
+		icon->kind = DESKTOP_ICON_PYTHON;
+	else if (xv6_desktop_contains_ci(name, "editor") ||
+		 xv6_desktop_contains_ci(target, "vim"))
+		icon->kind = DESKTOP_ICON_EDITOR;
+	else if (xv6_desktop_contains_ci(name, "browser") ||
+		 xv6_desktop_contains_ci(name, "webkit") ||
+		 xv6_desktop_contains_ci(target, "netsurf") ||
+		 xv6_desktop_contains_ci(target, "webkit") ||
+		 xv6_desktop_contains_ci(target, "chrom"))
+		icon->kind = DESKTOP_ICON_BROWSER;
+	else if (xv6_desktop_contains_ci(name, "game") ||
+		 xv6_desktop_contains_ci(target, "peanutgb"))
+		icon->kind = DESKTOP_ICON_GAME;
+	else if (xv6_desktop_contains_ci(name, "gtk") ||
+		 xv6_desktop_contains_ci(target, "gtk"))
+		icon->kind = DESKTOP_ICON_GTK;
+	else if (xv6_desktop_contains_ci(name, "x11") ||
+		 xv6_desktop_contains_ci(target, "x11"))
+		icon->kind = DESKTOP_ICON_X11;
+	else if (xv6_desktop_contains_ci(name, "3d") ||
+		 xv6_desktop_contains_ci(name, "gl") ||
+		 xv6_desktop_contains_ci(name, "egl") ||
+		 xv6_desktop_contains_ci(target, "gl") ||
+		 xv6_desktop_contains_ci(target, "egl"))
+		icon->kind = DESKTOP_ICON_GL;
 }
 
 static int
@@ -1237,6 +1458,10 @@ xv6_desktop_load_icons(struct background *background)
 		xv6_desktop_copy_text(icon->name, sizeof(icon->name), de->d_name);
 		xv6_desktop_path_join(icon->path, sizeof(icon->path),
 				      XV6_DESKTOP_DIR, de->d_name);
+		if (!realpath(icon->path, icon->target_path))
+			xv6_desktop_copy_text(icon->target_path,
+					      sizeof(icon->target_path),
+					      icon->path);
 		if (stat(icon->path, &st) != 0)
 			continue;
 		if (S_ISDIR(st.st_mode)) {
@@ -1251,6 +1476,7 @@ xv6_desktop_load_icons(struct background *background)
 		} else {
 			icon->kind = DESKTOP_ICON_FILE;
 		}
+		xv6_desktop_infer_icon_kind(icon);
 		background->icon_count++;
 	}
 	closedir(dir);
@@ -1333,6 +1559,77 @@ xv6_desktop_draw_label(cairo_t *cr, const char *name, double cx, double y)
 	}
 }
 
+static uint32_t
+xv6_desktop_icon_default_color(enum desktop_icon_kind kind)
+{
+	switch (kind) {
+	case DESKTOP_ICON_DIR:
+	case DESKTOP_ICON_FILEMGR:
+		return 0xffd5a34c;
+	case DESKTOP_ICON_TERMINAL:
+		return 0xff263449;
+	case DESKTOP_ICON_BROWSER:
+		return 0xff3d6e9e;
+	case DESKTOP_ICON_PYTHON:
+		return 0xff4b72b8;
+	case DESKTOP_ICON_EDITOR:
+	case DESKTOP_ICON_TEXT:
+		return 0xffa65c3d;
+	case DESKTOP_ICON_GAME:
+		return 0xff6a5cad;
+	case DESKTOP_ICON_GL:
+		return 0xff3d8a6e;
+	case DESKTOP_ICON_X11:
+		return 0xff2d3644;
+	case DESKTOP_ICON_GTK:
+		return 0xff6ea63d;
+	case DESKTOP_ICON_SHORTCUT:
+		return 0xff5cb4d9;
+	case DESKTOP_ICON_IMAGE:
+		return 0xff46a27c;
+	case DESKTOP_ICON_ARCHIVE:
+		return 0xffa9783a;
+	case DESKTOP_ICON_MEDIA:
+		return 0xff7a5cad;
+	case DESKTOP_ICON_EXEC:
+		return 0xff6ea63d;
+	case DESKTOP_ICON_FILE:
+	default:
+		return 0xffe9eef2;
+	}
+}
+
+static void
+xv6_desktop_draw_center_text(cairo_t *cr, const char *text,
+			     double cx, double baseline, double size)
+{
+	cairo_text_extents_t extents;
+
+	cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
+			       CAIRO_FONT_WEIGHT_BOLD);
+	cairo_set_font_size(cr, size);
+	cairo_text_extents(cr, text, &extents);
+	cairo_set_source_rgba(cr, 1, 1, 1, 0.96);
+	cairo_move_to(cr, cx - extents.width / 2.0, baseline);
+	cairo_show_text(cr, text);
+}
+
+static void
+xv6_desktop_draw_file_sheet(cairo_t *cr, double x, double y,
+			    double w, double h)
+{
+	cairo_set_source_rgba(cr, 1, 1, 1, 0.90);
+	cairo_rectangle(cr, x, y, w - 6, h);
+	cairo_rectangle(cr, x + w - 6, y + 6, 6, h - 6);
+	cairo_fill(cr);
+	cairo_set_source_rgba(cr, 0.72, 0.78, 0.84, 1.0);
+	cairo_move_to(cr, x + w - 6, y);
+	cairo_line_to(cr, x + w, y + 6);
+	cairo_line_to(cr, x + w - 6, y + 6);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+}
+
 static void
 xv6_desktop_draw_icon_body(cairo_t *cr, const struct desktop_icon *icon,
 			   double x, double y)
@@ -1340,16 +1637,8 @@ xv6_desktop_draw_icon_body(cairo_t *cr, const struct desktop_icon *icon,
 	uint32_t color = icon->icon_color;
 	double r, g, b;
 
-	if (!color) {
-		if (icon->kind == DESKTOP_ICON_DIR)
-			color = 0xffdbb35a;
-		else if (icon->kind == DESKTOP_ICON_SHORTCUT)
-			color = 0xff5cb4d9;
-		else if (icon->kind == DESKTOP_ICON_EXEC)
-			color = 0xff6ea63d;
-		else
-			color = 0xffe9eef2;
-	}
+	if (!color)
+		color = xv6_desktop_icon_default_color(icon->kind);
 
 	r = ((color >> 16) & 0xff) / 255.0;
 	g = ((color >> 8) & 0xff) / 255.0;
@@ -1371,26 +1660,139 @@ xv6_desktop_draw_icon_body(cairo_t *cr, const struct desktop_icon *icon,
 	rounded_rect(cr, 4, 10, 40, 36, 4);
 	cairo_fill(cr);
 
-	if (icon->kind == DESKTOP_ICON_SHORTCUT) {
+	if (icon->icon_char) {
+		char label[2] = { icon->icon_char, 0 };
+
+		xv6_desktop_draw_center_text(cr, label, 24, 39, 24.0);
+		cairo_restore(cr);
+		return;
+	}
+
+	switch (icon->kind) {
+	case DESKTOP_ICON_TERMINAL:
+	case DESKTOP_ICON_EXEC:
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+		cairo_set_line_width(cr, 3.0);
+		cairo_move_to(cr, 14, 23);
+		cairo_line_to(cr, 20, 28);
+		cairo_line_to(cr, 14, 33);
+		cairo_stroke(cr);
+		cairo_rectangle(cr, 24, 34, 10, 3);
+		cairo_fill(cr);
+		break;
+	case DESKTOP_ICON_FILEMGR:
+	case DESKTOP_ICON_DIR:
+		cairo_set_source_rgba(cr, 1, 0.92, 0.62, 0.98);
+		rounded_rect(cr, 10, 18, 25, 25, 3);
+		cairo_fill(cr);
+		rounded_rect(cr, 8, 24, 40, 40, 4);
+		cairo_fill(cr);
+		cairo_set_source_rgba(cr, 0.72, 0.45, 0.18, 0.35);
+		cairo_rectangle(cr, 12, 29, 28, 2);
+		cairo_fill(cr);
+		break;
+	case DESKTOP_ICON_BROWSER:
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+		cairo_set_line_width(cr, 2.0);
+		cairo_arc(cr, 24, 28, 13, 0, 2 * M_PI);
+		cairo_stroke(cr);
+		cairo_move_to(cr, 11, 28);
+		cairo_line_to(cr, 37, 28);
+		cairo_move_to(cr, 24, 15);
+		cairo_curve_to(cr, 17, 21, 17, 35, 24, 41);
+		cairo_curve_to(cr, 31, 35, 31, 21, 24, 15);
+		cairo_stroke(cr);
+		break;
+	case DESKTOP_ICON_PYTHON:
+		xv6_desktop_draw_center_text(cr, "Py", 24, 36, 18.0);
+		break;
+	case DESKTOP_ICON_EDITOR:
+	case DESKTOP_ICON_TEXT:
+		xv6_desktop_draw_file_sheet(cr, 13, 16, 22, 26);
+		cairo_set_source_rgba(cr, r * 0.65, g * 0.65, b * 0.65, 1.0);
+		for (int i = 0; i < 4; i++) {
+			cairo_rectangle(cr, 17, 23 + i * 4, 14, 1.5);
+			cairo_fill(cr);
+		}
+		break;
+	case DESKTOP_ICON_GAME:
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+		rounded_rect(cr, 10, 23, 38, 38, 8);
+		cairo_fill(cr);
+		cairo_set_source_rgba(cr, r, g, b, 1.0);
+		cairo_rectangle(cr, 16, 29, 10, 3);
+		cairo_rectangle(cr, 19, 26, 3, 10);
+		cairo_fill(cr);
+		cairo_arc(cr, 31, 29, 2.5, 0, 2 * M_PI);
+		cairo_arc(cr, 37, 34, 2.5, 0, 2 * M_PI);
+		cairo_fill(cr);
+		break;
+	case DESKTOP_ICON_GL:
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.90);
+		cairo_set_line_width(cr, 2.0);
+		cairo_move_to(cr, 24, 15);
+		cairo_line_to(cr, 36, 22);
+		cairo_line_to(cr, 36, 35);
+		cairo_line_to(cr, 24, 42);
+		cairo_line_to(cr, 12, 35);
+		cairo_line_to(cr, 12, 22);
+		cairo_close_path(cr);
+		cairo_stroke(cr);
+		cairo_move_to(cr, 24, 15);
+		cairo_line_to(cr, 24, 29);
+		cairo_line_to(cr, 36, 22);
+		cairo_move_to(cr, 24, 29);
+		cairo_line_to(cr, 12, 22);
+		cairo_move_to(cr, 24, 29);
+		cairo_line_to(cr, 24, 42);
+		cairo_stroke(cr);
+		break;
+	case DESKTOP_ICON_X11:
+		xv6_desktop_draw_center_text(cr, "X", 24, 38, 25.0);
+		break;
+	case DESKTOP_ICON_GTK:
+		xv6_desktop_draw_center_text(cr, "G", 24, 38, 24.0);
+		break;
+	case DESKTOP_ICON_SHORTCUT:
 		cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
 		cairo_rectangle(cr, 30, 31, 10, 3);
 		cairo_rectangle(cr, 37, 24, 3, 10);
 		cairo_fill(cr);
-	}
-
-	if (icon->icon_char) {
-		char label[2] = { icon->icon_char, 0 };
-		cairo_text_extents_t extents;
-
-		cairo_select_font_face(cr, "sans-serif",
-				       CAIRO_FONT_SLANT_NORMAL,
-				       CAIRO_FONT_WEIGHT_BOLD);
-		cairo_set_font_size(cr, 24.0);
-		cairo_text_extents(cr, label, &extents);
+		break;
+	case DESKTOP_ICON_IMAGE:
+		xv6_desktop_draw_file_sheet(cr, 13, 16, 22, 26);
+		cairo_set_source_rgba(cr, 0.22, 0.54, 0.40, 1.0);
+		cairo_move_to(cr, 17, 36);
+		cairo_line_to(cr, 24, 27);
+		cairo_line_to(cr, 31, 36);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+		cairo_set_source_rgba(cr, 0.95, 0.78, 0.24, 1.0);
+		cairo_arc(cr, 20, 23, 2.5, 0, 2 * M_PI);
+		cairo_fill(cr);
+		break;
+	case DESKTOP_ICON_ARCHIVE:
 		cairo_set_source_rgba(cr, 1, 1, 1, 0.96);
-		cairo_move_to(cr, 24 - extents.width / 2.0,
-			      33 + extents.height / 2.0);
-		cairo_show_text(cr, label);
+		cairo_rectangle(cr, 16, 16, 16, 26);
+		cairo_fill(cr);
+		cairo_set_source_rgba(cr, r * 0.65, g * 0.65, b * 0.65, 1.0);
+		for (int i = 0; i < 5; i++) {
+			cairo_rectangle(cr, 22, 17 + i * 5, 4, 3);
+			cairo_fill(cr);
+		}
+		break;
+	case DESKTOP_ICON_MEDIA:
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+		cairo_move_to(cr, 18, 18);
+		cairo_line_to(cr, 18, 39);
+		cairo_line_to(cr, 34, 28.5);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+		break;
+	case DESKTOP_ICON_FILE:
+	default:
+		xv6_desktop_draw_file_sheet(cr, 13, 16, 22, 26);
+		break;
 	}
 	cairo_restore(cr);
 }
@@ -1452,13 +1854,25 @@ xv6_desktop_launch_icon(const struct desktop_icon *icon)
 {
 	const char *path = icon->exec_path[0] ? icon->exec_path : icon->path;
 	const char *arg = icon->exec_arg[0] ? icon->exec_arg : NULL;
+	bool use_shell = false;
+	int status;
 	pid_t pid;
 
-	if (icon->kind == DESKTOP_ICON_FILE)
+	if (xv6_desktop_icon_is_file_like(icon->kind))
 		return;
 	if (icon->kind == DESKTOP_ICON_DIR) {
 		path = "/bin/filemgr";
 		arg = icon->path;
+	} else {
+		int fd = open(path, O_RDONLY);
+		char magic[2] = { 0, 0 };
+
+		if (fd >= 0) {
+			if (read(fd, magic, sizeof(magic)) == (ssize_t)sizeof(magic) &&
+			    magic[0] == '#' && magic[1] == '!')
+				use_shell = true;
+			close(fd);
+		}
 	}
 
 	pid = fork();
@@ -1475,13 +1889,21 @@ xv6_desktop_launch_icon(const struct desktop_icon *icon)
 			dup2(logfd, 2);
 			close(logfd);
 		}
-		if (arg)
+		if (use_shell && arg)
+			execl("/bin/sh", "sh", path, arg, NULL);
+		else if (use_shell)
+			execl("/bin/sh", "sh", path, NULL);
+		else if (arg)
 			execl(path, xv6_desktop_base_name(path), arg, NULL);
 		else
 			execl(path, xv6_desktop_base_name(path), NULL);
+		fprintf(stderr, "weston-desktop-shell: launch '%s' failed: %s\n",
+			path, strerror(errno));
 		_exit(127);
 	}
-	waitpid(pid, NULL, WNOHANG);
+	xv6_desktop_note_child(pid, icon->name, path);
+	if (waitpid(pid, &status, WNOHANG) == pid)
+		xv6_desktop_log_child_exit(pid, status);
 }
 
 static int
