@@ -42,6 +42,11 @@
 #include <limits.h>
 #include <time.h>
 #include <assert.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 
 #include <wayland-client.h>
 
@@ -88,6 +93,7 @@ enum desktop_icon_kind {
 	DESKTOP_ICON_GL,
 	DESKTOP_ICON_X11,
 	DESKTOP_ICON_GTK,
+	DESKTOP_ICON_SETTINGS,
 	DESKTOP_ICON_TEXT,
 	DESKTOP_ICON_IMAGE,
 	DESKTOP_ICON_ARCHIVE,
@@ -159,9 +165,12 @@ struct panel {
 	struct window *window;
 	struct widget *widget;
 	struct wl_list launcher_list;
+	struct panel_network *network;
 	struct panel_clock *clock;
 	int painted;
 	int task_x, task_y, task_width, task_height;
+	bool has_hovered_task;
+	uint32_t hovered_task_id;
 	enum weston_desktop_shell_panel_position panel_position;
 	enum clock_format clock_format;
 	uint32_t color;
@@ -189,6 +198,7 @@ struct background {
 	bool desktop_icons_enabled;
 	int icon_count;
 	int selected_icon;
+	int hovered_icon;
 	int pointer_x;
 	int pointer_y;
 	uint32_t last_click_time;
@@ -226,6 +236,22 @@ struct panel_clock {
 	struct toytimer timer;
 	char *format_string;
 	time_t refresh_timer;
+};
+
+enum panel_network_state {
+	PANEL_NETWORK_OFFLINE,
+	PANEL_NETWORK_LINK,
+	PANEL_NETWORK_ONLINE,
+};
+
+struct panel_network {
+	struct widget *widget;
+	struct panel *panel;
+	struct toytimer timer;
+	enum panel_network_state state;
+	char ifname[IFNAMSIZ];
+	char addr[INET_ADDRSTRLEN];
+	char tooltip[128];
 };
 
 struct unlock_dialog {
@@ -530,17 +556,29 @@ panel_draw_tasks(struct panel *panel, cairo_t *cr)
 	wl_list_for_each(task, &panel->desktop->task_list, link) {
 		int text_x = x + 10;
 		int text_y = panel->task_y + panel->task_height / 2 + 4;
+		bool hovered = panel->has_hovered_task &&
+			panel->hovered_task_id == task->id;
 
 		if (x >= panel->task_x + panel->task_width)
 			break;
 
 		if (task->active)
 			cairo_set_source_rgba(cr, 0.26, 0.47, 0.64, 0.95);
+		else if (hovered)
+			cairo_set_source_rgba(cr, 0.24, 0.28, 0.33, 0.94);
 		else
 			cairo_set_source_rgba(cr, 0.16, 0.19, 0.22, 0.88);
 		cairo_rectangle(cr, x + 3, panel->task_y + 4,
 				width - 6, panel->task_height - 8);
 		cairo_fill(cr);
+
+		if (hovered) {
+			cairo_set_source_rgba(cr, 1.0, 1.0, 1.0,
+					      task->active ? 0.42 : 0.28);
+			cairo_rectangle(cr, x + 3.5, panel->task_y + 4.5,
+					width - 7, panel->task_height - 9);
+			cairo_stroke(cr);
+		}
 
 		cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, task->active ? 1.0 : 0.82);
 		cairo_rectangle(cr, x + 8, panel->task_y + 4,
@@ -642,13 +680,228 @@ panel_motion_handler(struct widget *widget, struct input *input,
 {
 	struct panel *panel = data;
 	struct panel_task *task = panel_task_at(panel, x, y);
+	bool had_hover = panel->has_hovered_task;
+	uint32_t old_id = panel->hovered_task_id;
 
-	if (task)
+	if (task) {
+		panel->has_hovered_task = true;
+		panel->hovered_task_id = task->id;
 		widget_set_tooltip(widget, task->title, x, y);
-	else
+	} else {
+		panel->has_hovered_task = false;
 		widget_destroy_tooltip(widget);
+	}
+
+	if (had_hover != panel->has_hovered_task ||
+	    old_id != panel->hovered_task_id)
+		widget_schedule_redraw(widget);
 
 	return CURSOR_LEFT_PTR;
+}
+
+static void
+panel_leave_handler(struct widget *widget, struct input *input, void *data)
+{
+	struct panel *panel = data;
+
+	(void)input;
+	if (panel->has_hovered_task) {
+		panel->has_hovered_task = false;
+		widget_schedule_redraw(widget);
+	}
+	widget_destroy_tooltip(widget);
+}
+
+static void
+panel_network_update(struct panel_network *network)
+{
+	static const char *const names[] = { "en0", "en1", "eth0" };
+	int fd;
+
+	network->state = PANEL_NETWORK_OFFLINE;
+	snprintf(network->ifname, sizeof(network->ifname), "%s", "");
+	snprintf(network->addr, sizeof(network->addr), "%s", "");
+	snprintf(network->tooltip, sizeof(network->tooltip),
+		 "Network disconnected");
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0)
+		return;
+
+	for (size_t i = 0; i < ARRAY_LENGTH(names); i++) {
+		struct ifreq ifr;
+		short flags;
+
+		memset(&ifr, 0, sizeof(ifr));
+		snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", names[i]);
+		if (ioctl(fd, SIOCGIFFLAGS, &ifr) < 0)
+			continue;
+
+		flags = ifr.ifr_flags;
+		snprintf(network->ifname, sizeof(network->ifname), "%s", names[i]);
+		if (!(flags & IFF_UP))
+			continue;
+
+		network->state = PANEL_NETWORK_LINK;
+		if (flags & IFF_RUNNING) {
+			memset(&ifr, 0, sizeof(ifr));
+			snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s",
+				 names[i]);
+			if (ioctl(fd, SIOCGIFADDR, &ifr) == 0) {
+				struct sockaddr_in *sin =
+					(struct sockaddr_in *)&ifr.ifr_addr;
+
+				if (sin->sin_addr.s_addr != 0 &&
+				    inet_ntop(AF_INET, &sin->sin_addr,
+					      network->addr,
+					      sizeof(network->addr))) {
+					network->state = PANEL_NETWORK_ONLINE;
+					snprintf(network->tooltip,
+						 sizeof(network->tooltip),
+						 "Network connected: %s %s",
+						 network->ifname,
+						 network->addr);
+					break;
+				}
+			}
+			snprintf(network->tooltip, sizeof(network->tooltip),
+				 "Network link up: %s", network->ifname);
+			break;
+		}
+
+		snprintf(network->tooltip, sizeof(network->tooltip),
+			 "Network interface down: %s", network->ifname);
+		break;
+	}
+
+	close(fd);
+}
+
+static int panel_network_timer_reset(struct panel_network *network);
+
+static void
+panel_network_func(struct toytimer *tt)
+{
+	struct panel_network *network =
+		container_of(tt, struct panel_network, timer);
+
+	panel_network_update(network);
+	widget_schedule_redraw(network->widget);
+	panel_network_timer_reset(network);
+}
+
+static int
+panel_network_timer_reset(struct panel_network *network)
+{
+	struct itimerspec its;
+
+	its.it_interval.tv_sec = 0;
+	its.it_interval.tv_nsec = 0;
+	its.it_value.tv_sec = 2;
+	its.it_value.tv_nsec = 0;
+	toytimer_arm(&network->timer, &its);
+	return 0;
+}
+
+static void
+panel_network_redraw_handler(struct widget *widget, void *data)
+{
+	struct panel_network *network = data;
+	struct rectangle allocation;
+	cairo_t *cr;
+	double cx, cy;
+	double r, g, b;
+
+	panel_network_update(network);
+	widget_get_allocation(widget, &allocation);
+	if (allocation.width == 0 || allocation.height == 0)
+		return;
+
+	switch (network->state) {
+	case PANEL_NETWORK_ONLINE:
+		r = 0.30; g = 0.78; b = 0.48;
+		break;
+	case PANEL_NETWORK_LINK:
+		r = 0.94; g = 0.68; b = 0.25;
+		break;
+	case PANEL_NETWORK_OFFLINE:
+	default:
+		r = 0.55; g = 0.60; b = 0.65;
+		break;
+	}
+
+	cx = allocation.x + allocation.width / 2.0;
+	cy = allocation.y + allocation.height / 2.0;
+	cr = widget_cairo_create(network->panel->widget);
+
+	cairo_set_source_rgba(cr, 0, 0, 0, 0.45);
+	cairo_arc(cr, cx, cy, 12.0, 0, 2 * M_PI);
+	cairo_fill(cr);
+
+	cairo_set_line_width(cr, 2.0);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	cairo_set_source_rgba(cr, r, g, b, 0.96);
+	cairo_arc(cr, cx, cy + 5, 3.0, M_PI, 2 * M_PI);
+	cairo_stroke(cr);
+	cairo_arc(cr, cx, cy + 5, 8.0, 1.14 * M_PI, 1.86 * M_PI);
+	cairo_stroke(cr);
+	cairo_arc(cr, cx, cy + 5, 13.0, 1.22 * M_PI, 1.78 * M_PI);
+	cairo_stroke(cr);
+	cairo_arc(cr, cx, cy + 7, 1.6, 0, 2 * M_PI);
+	cairo_fill(cr);
+
+	if (network->state == PANEL_NETWORK_OFFLINE) {
+		cairo_set_source_rgba(cr, 0.95, 0.30, 0.30, 0.96);
+		cairo_move_to(cr, cx - 9, cy + 10);
+		cairo_line_to(cr, cx + 9, cy - 10);
+		cairo_stroke(cr);
+	}
+
+	cairo_destroy(cr);
+}
+
+static int
+panel_network_motion_handler(struct widget *widget, struct input *input,
+			     uint32_t time, float x, float y, void *data)
+{
+	struct panel_network *network = data;
+
+	widget_set_tooltip(widget, network->tooltip, x, y);
+	return CURSOR_LEFT_PTR;
+}
+
+static void
+panel_network_leave_handler(struct widget *widget,
+			    struct input *input, void *data)
+{
+	widget_destroy_tooltip(widget);
+}
+
+static void
+panel_destroy_network(struct panel_network *network)
+{
+	widget_destroy(network->widget);
+	toytimer_fini(&network->timer);
+	free(network);
+}
+
+static void
+panel_add_network(struct panel *panel)
+{
+	struct panel_network *network;
+
+	network = xzalloc(sizeof *network);
+	network->panel = panel;
+	panel->network = network;
+	panel_network_update(network);
+	toytimer_init(&network->timer, CLOCK_MONOTONIC,
+		      window_get_display(panel->window), panel_network_func);
+	panel_network_timer_reset(network);
+
+	network->widget = widget_add_widget(panel->widget, network);
+	widget_set_redraw_handler(network->widget, panel_network_redraw_handler);
+	widget_set_motion_handler(network->widget, panel_network_motion_handler);
+	widget_set_leave_handler(network->widget, panel_network_leave_handler);
 }
 
 static void
@@ -852,6 +1105,8 @@ panel_resize_handler(struct widget *widget,
 	int y = 0;
 	int w = height > width ? width : height;
 	int h = w;
+	int clock_w;
+	int network_w = 36;
 	int horizontal = panel->panel_position == WESTON_DESKTOP_SHELL_PANEL_POSITION_TOP || panel->panel_position == WESTON_DESKTOP_SHELL_PANEL_POSITION_BOTTOM;
 	int first_pad_h = horizontal ? 0 : DEFAULT_SPACING / 2;
 	int first_pad_w = horizontal ? DEFAULT_SPACING / 2 : 0;
@@ -872,14 +1127,24 @@ panel_resize_handler(struct widget *widget,
 	panel->task_height = 0;
 
 	if (panel->clock_format == CLOCK_FORMAT_SECONDS)
-		w = 170;
+		clock_w = 170;
 	else /* CLOCK_FORMAT_MINUTES and 24H versions */
-		w = 150;
+		clock_w = 150;
 
-	if (horizontal)
-		x = width - w;
-	else
-		y = height - (h = DEFAULT_SPACING * 3);
+	if (horizontal) {
+		x = width;
+		if (panel->clock)
+			x -= clock_w;
+		if (panel->network)
+			x -= network_w;
+	} else {
+		y = height;
+		h = DEFAULT_SPACING * 3;
+		if (panel->clock)
+			y -= h;
+		if (panel->network)
+			y -= h;
+	}
 
 	if (horizontal) {
 		panel->task_width = x - panel->task_x - DEFAULT_SPACING / 2;
@@ -893,9 +1158,33 @@ panel_resize_handler(struct widget *widget,
 	if (panel->task_height < 0)
 		panel->task_height = 0;
 
-	if (panel->clock)
-		widget_set_allocation(panel->clock->widget,
-				      x, y, w + 1, h + 1);
+	if (horizontal) {
+		int status_x = width;
+
+		if (panel->network) {
+			status_x -= network_w;
+			widget_set_allocation(panel->network->widget,
+					      status_x, y, network_w + 1, h + 1);
+		}
+		if (panel->clock) {
+			status_x -= clock_w;
+			widget_set_allocation(panel->clock->widget,
+					      status_x, y, clock_w + 1, h + 1);
+		}
+	} else {
+		int status_y = height;
+
+		if (panel->network) {
+			status_y -= h;
+			widget_set_allocation(panel->network->widget,
+					      x, status_y, w + 1, h + 1);
+		}
+		if (panel->clock) {
+			status_y -= h;
+			widget_set_allocation(panel->clock->widget,
+					      x, status_y, w + 1, h + 1);
+		}
+	}
 }
 
 static void
@@ -969,6 +1258,8 @@ panel_destroy(struct panel *panel)
 
 	if (panel->clock)
 		panel_destroy_clock(panel->clock);
+	if (panel->network)
+		panel_destroy_network(panel->network);
 
 	wl_list_for_each_safe(launcher, tmp, &panel->launcher_list, link)
 		panel_destroy_launcher(launcher);
@@ -1001,9 +1292,11 @@ panel_create(struct desktop *desktop, struct output *output)
 	widget_set_resize_handler(panel->widget, panel_resize_handler);
 	widget_set_button_handler(panel->widget, panel_button_handler);
 	widget_set_motion_handler(panel->widget, panel_motion_handler);
+	widget_set_leave_handler(panel->widget, panel_leave_handler);
 
 	panel->panel_position = desktop->panel_position;
 	panel->clock_format = desktop->clock_format;
+	panel_add_network(panel);
 	if (panel->clock_format != CLOCK_FORMAT_NONE)
 		panel_add_clock(panel);
 
@@ -1315,6 +1608,9 @@ xv6_desktop_infer_icon_kind(struct desktop_icon *icon)
 	else if (xv6_desktop_contains_ci(name, "editor") ||
 		 xv6_desktop_contains_ci(target, "vim"))
 		icon->kind = DESKTOP_ICON_EDITOR;
+	else if (xv6_desktop_contains_ci(name, "settings") ||
+		 xv6_desktop_contains_ci(target, "xv6-settings"))
+		icon->kind = DESKTOP_ICON_SETTINGS;
 	else if (xv6_desktop_contains_ci(name, "browser") ||
 		 xv6_desktop_contains_ci(name, "webkit") ||
 		 xv6_desktop_contains_ci(target, "netsurf") ||
@@ -1436,6 +1732,7 @@ xv6_desktop_load_icons(struct background *background)
 
 	background->icon_count = 0;
 	background->selected_icon = -1;
+	background->hovered_icon = -1;
 	background->last_click_icon = -1;
 	dir = opendir(XV6_DESKTOP_DIR);
 	if (!dir) {
@@ -1583,6 +1880,8 @@ xv6_desktop_icon_default_color(enum desktop_icon_kind kind)
 		return 0xff2d3644;
 	case DESKTOP_ICON_GTK:
 		return 0xff6ea63d;
+	case DESKTOP_ICON_SETTINGS:
+		return 0xff5f7f95;
 	case DESKTOP_ICON_SHORTCUT:
 		return 0xff5cb4d9;
 	case DESKTOP_ICON_IMAGE:
@@ -1753,6 +2052,25 @@ xv6_desktop_draw_icon_body(cairo_t *cr, const struct desktop_icon *icon,
 	case DESKTOP_ICON_GTK:
 		xv6_desktop_draw_center_text(cr, "G", 24, 38, 24.0);
 		break;
+	case DESKTOP_ICON_SETTINGS:
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+		cairo_set_line_width(cr, 2.5);
+		cairo_arc(cr, 24, 29, 9.5, 0, 2 * M_PI);
+		cairo_stroke(cr);
+		cairo_arc(cr, 24, 29, 3.5, 0, 2 * M_PI);
+		cairo_fill(cr);
+		for (int i = 0; i < 8; i++) {
+			double a = i * M_PI / 4.0;
+			double x0 = 24 + cos(a) * 13.0;
+			double y0 = 29 + sin(a) * 13.0;
+			double x1 = 24 + cos(a) * 17.0;
+			double y1 = 29 + sin(a) * 17.0;
+
+			cairo_move_to(cr, x0, y0);
+			cairo_line_to(cr, x1, y1);
+		}
+		cairo_stroke(cr);
+		break;
 	case DESKTOP_ICON_SHORTCUT:
 		cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
 		cairo_rectangle(cr, 30, 31, 10, 3);
@@ -1810,6 +2128,12 @@ xv6_desktop_draw_icons(cairo_t *cr, struct background *background,
 
 		if (i == background->selected_icon) {
 			cairo_set_source_rgba(cr, 0.31, 0.62, 0.91, 0.38);
+			rounded_rect(cr, icon->x - 6, icon->y - 8,
+				     icon->x + XV6_DESKTOP_ICON_W + 6,
+				     icon->y + XV6_DESKTOP_ICON_H + 4, 5);
+			cairo_fill(cr);
+		} else if (i == background->hovered_icon) {
+			cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.16);
 			rounded_rect(cr, icon->x - 6, icon->y - 8,
 				     icon->x + XV6_DESKTOP_ICON_W + 6,
 				     icon->y + XV6_DESKTOP_ICON_H + 4, 5);
@@ -1911,11 +2235,17 @@ background_enter_handler(struct widget *widget, struct input *input,
 			 float x, float y, void *data)
 {
 	struct background *background = data;
+	int hovered;
 
-	(void)widget;
 	(void)input;
 	background->pointer_x = (int)x;
 	background->pointer_y = (int)y;
+	hovered = xv6_desktop_icon_at(background, background->pointer_x,
+				      background->pointer_y);
+	if (hovered != background->hovered_icon) {
+		background->hovered_icon = hovered;
+		widget_schedule_redraw(widget);
+	}
 	return CURSOR_LEFT_PTR;
 }
 
@@ -1924,13 +2254,31 @@ background_motion_handler(struct widget *widget, struct input *input,
 			  uint32_t time, float x, float y, void *data)
 {
 	struct background *background = data;
+	int hovered;
 
-	(void)widget;
 	(void)input;
 	(void)time;
 	background->pointer_x = (int)x;
 	background->pointer_y = (int)y;
+	hovered = xv6_desktop_icon_at(background, background->pointer_x,
+				      background->pointer_y);
+	if (hovered != background->hovered_icon) {
+		background->hovered_icon = hovered;
+		widget_schedule_redraw(widget);
+	}
 	return CURSOR_LEFT_PTR;
+}
+
+static void
+background_leave_handler(struct widget *widget, struct input *input, void *data)
+{
+	struct background *background = data;
+
+	(void)input;
+	if (background->hovered_icon != -1) {
+		background->hovered_icon = -1;
+		widget_schedule_redraw(widget);
+	}
 }
 
 static void
@@ -2468,10 +2816,12 @@ background_create(struct desktop *desktop, struct output *output)
 	widget_set_redraw_handler(background->widget, background_draw);
 	widget_set_enter_handler(background->widget, background_enter_handler);
 	widget_set_motion_handler(background->widget, background_motion_handler);
+	widget_set_leave_handler(background->widget, background_leave_handler);
 	widget_set_button_handler(background->widget, background_button_handler);
 	widget_set_transparent(background->widget, 0);
 	background->desktop_icons_enabled = true;
 	background->selected_icon = -1;
+	background->hovered_icon = -1;
 	background->last_click_icon = -1;
 	xv6_desktop_load_icons(background);
 
