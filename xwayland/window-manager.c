@@ -810,6 +810,29 @@ weston_wm_window_configure_frame(struct weston_wm_window *window)
 	weston_wm_configure_window(window->wm, window->frame_id, mask, values);
 }
 
+static bool
+weston_wm_window_root_position(struct weston_wm *wm, xcb_window_t window_id,
+			       struct weston_coord_global *pos)
+{
+	xcb_translate_coordinates_cookie_t cookie;
+	xcb_translate_coordinates_reply_t *reply;
+
+	cookie = xcb_translate_coordinates(wm->conn, window_id,
+					   wm->screen->root, 0, 0);
+	reply = xcb_translate_coordinates_reply(wm->conn, cookie, NULL);
+	if (!reply)
+		return false;
+
+	if (!reply->same_screen) {
+		free(reply);
+		return false;
+	}
+
+	pos->c = weston_coord(reply->dst_x, reply->dst_y);
+	free(reply);
+	return true;
+}
+
 static void
 weston_wm_handle_configure_request(struct weston_wm *wm, xcb_generic_event_t *event)
 {
@@ -909,8 +932,14 @@ weston_wm_handle_configure_notify(struct weston_wm *wm, xcb_generic_event_t *eve
 	if (!wm_lookup_window(wm, configure_notify->window, &window))
 		return;
 
-	window->pos.c = weston_coord(configure_notify->x,
-				     configure_notify->y);
+	if (window->override_redirect &&
+	    weston_wm_window_root_position(wm, window->id, &window->pos)) {
+		wm_printf(wm, "XWM: translated override window %d to root %d,%d\n",
+			  window->id, (int)window->pos.c.x, (int)window->pos.c.y);
+	} else {
+		window->pos.c = weston_coord(configure_notify->x,
+					     configure_notify->y);
+	}
 	window->pos_dirty = false;
 
 	if (window->override_redirect) {
@@ -1730,6 +1759,11 @@ weston_wm_handle_create_notify(struct weston_wm *wm, xcb_generic_event_t *event)
 		return;
 
 	pos.c = weston_coord(create_notify->x, create_notify->y);
+	if (create_notify->override_redirect &&
+	    weston_wm_window_root_position(wm, create_notify->window, &pos)) {
+		wm_printf(wm, "XWM: translated override window %d to root %d,%d\n",
+			  create_notify->window, (int)pos.c.x, (int)pos.c.y);
+	}
 	weston_wm_window_create(wm, create_notify->window,
 				create_notify->width, create_notify->height,
 				pos, create_notify->override_redirect);
