@@ -402,6 +402,7 @@ struct drm_plane_state {
 	uint32_t src_w, src_h;
 	int32_t dest_x, dest_y;
 	uint32_t dest_w, dest_h;
+	uint32_t cursor_hotspot_x, cursor_hotspot_y;
 
 	uint32_t rotation;
 

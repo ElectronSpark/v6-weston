@@ -75,6 +75,7 @@
 #define XV6_DESKTOP_ICON_PAD_Y 36
 #define XV6_DESKTOP_ICON_STEP_X 112
 #define XV6_DESKTOP_ICON_STEP_Y 116
+#define XV6_PANEL_LOGO_PAD 6
 #ifndef ARRAY_LENGTH
 #define ARRAY_LENGTH(a) (sizeof(a) / sizeof((a)[0]))
 #endif
@@ -456,6 +457,86 @@ set_hex_color(cairo_t *cr, uint32_t color)
 			      ((color >> 24) & 0xff) / 255.0);
 }
 
+static void
+xv6_draw_gradient_logo(cairo_t *cr, double x, double y, double w, double h)
+{
+	cairo_pattern_t *pat;
+	cairo_text_extents_t extents;
+	const double tile = 6.0;
+
+	cairo_save(cr);
+	rounded_rect(cr, x, y, x + w, y + h, 5);
+	cairo_clip(cr);
+
+	pat = cairo_pattern_create_linear(x, y, x + w, y + h);
+	cairo_pattern_add_color_stop_rgb(pat, 0.0, 0.02, 0.07, 0.33);
+	cairo_pattern_add_color_stop_rgb(pat, 0.42, 0.02, 0.34, 0.36);
+	cairo_pattern_add_color_stop_rgb(pat, 0.70, 0.46, 0.42, 0.28);
+	cairo_pattern_add_color_stop_rgb(pat, 1.0, 0.68, 0.04, 0.42);
+	cairo_set_source(cr, pat);
+	cairo_paint(cr);
+	cairo_pattern_destroy(pat);
+
+	for (double yy = y; yy < y + h; yy += tile) {
+		for (double xx = x; xx < x + w; xx += tile) {
+			int cell = ((int)((xx - x) / tile) + (int)((yy - y) / tile)) & 1;
+
+			cairo_set_source_rgba(cr, cell ? 1.0 : 0.0,
+					      cell ? 1.0 : 0.0,
+					      cell ? 1.0 : 0.0,
+					      cell ? 0.055 : 0.13);
+			cairo_rectangle(cr, xx, yy, tile, tile);
+			cairo_fill(cr);
+		}
+	}
+
+	cairo_restore(cr);
+
+	cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.22);
+	rounded_rect(cr, x + 0.5, y + 0.5, x + w - 0.5, y + h - 0.5, 5);
+	cairo_stroke(cr);
+
+	cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
+			       CAIRO_FONT_WEIGHT_BOLD);
+	cairo_set_font_size(cr, 11.5);
+	cairo_text_extents(cr, "xv6", &extents);
+	cairo_move_to(cr,
+		      x + (w - extents.width) / 2.0 - extents.x_bearing,
+		      y + (h - extents.height) / 2.0 - extents.y_bearing);
+	cairo_set_source_rgba(cr, 0, 0, 0, 0.48);
+	cairo_text_path(cr, "xv6");
+	cairo_set_line_width(cr, 2.0);
+	cairo_stroke_preserve(cr);
+	cairo_set_source_rgba(cr, 1, 1, 1, 0.96);
+	cairo_fill(cr);
+}
+
+static void
+panel_draw_logo(struct panel *panel, cairo_t *cr, const struct rectangle *allocation)
+{
+	double logo_w, size, x, y;
+	bool horizontal =
+		panel->panel_position == WESTON_DESKTOP_SHELL_PANEL_POSITION_TOP ||
+		panel->panel_position == WESTON_DESKTOP_SHELL_PANEL_POSITION_BOTTOM;
+
+	if (allocation->width <= XV6_PANEL_LOGO_PAD * 2 ||
+	    allocation->height <= XV6_PANEL_LOGO_PAD * 2)
+		return;
+
+	size = horizontal ? allocation->height : allocation->width;
+	size -= XV6_PANEL_LOGO_PAD * 2;
+	if (size < 12)
+		return;
+
+	logo_w = horizontal ? size * 1.28 : size;
+	x = horizontal ? allocation->x + XV6_PANEL_LOGO_PAD :
+		allocation->x + (allocation->width - logo_w) / 2.0;
+	y = horizontal ? allocation->y + (allocation->height - size) / 2.0 :
+		allocation->y + XV6_PANEL_LOGO_PAD;
+
+	xv6_draw_gradient_logo(cr, x, y, logo_w, size);
+}
+
 static struct panel_task *
 desktop_find_task(struct desktop *desktop, uint32_t id)
 {
@@ -603,11 +684,14 @@ panel_redraw_handler(struct widget *widget, void *data)
 	cairo_surface_t *surface;
 	cairo_t *cr;
 	struct panel *panel = data;
+	struct rectangle allocation;
 
 	cr = widget_cairo_create(panel->widget);
 	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
 	set_hex_color(cr, panel->color);
 	cairo_paint(cr);
+	widget_get_allocation(widget, &allocation);
+	panel_draw_logo(panel, cr, &allocation);
 	panel_draw_tasks(panel, cr);
 
 	cairo_destroy(cr);
@@ -1110,6 +1194,12 @@ panel_resize_handler(struct widget *widget,
 	int horizontal = panel->panel_position == WESTON_DESKTOP_SHELL_PANEL_POSITION_TOP || panel->panel_position == WESTON_DESKTOP_SHELL_PANEL_POSITION_BOTTOM;
 	int first_pad_h = horizontal ? 0 : DEFAULT_SPACING / 2;
 	int first_pad_w = horizontal ? DEFAULT_SPACING / 2 : 0;
+	int logo_advance = horizontal ? w + DEFAULT_SPACING / 2 : h + DEFAULT_SPACING / 2;
+
+	if (horizontal)
+		x += logo_advance;
+	else
+		y += logo_advance;
 
 	wl_list_for_each(launcher, &panel->launcher_list, link) {
 		widget_set_allocation(launcher->widget, x, y,

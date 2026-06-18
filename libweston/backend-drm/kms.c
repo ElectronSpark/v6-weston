@@ -30,6 +30,8 @@
 #include "config.h"
 
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -44,6 +46,10 @@
 
 #ifndef DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP
 #define DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP 0x15
+#endif
+
+#ifndef DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT
+#define DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT 6
 #endif
 
 struct drm_property_enum_info plane_type_enums[] = {
@@ -136,6 +142,8 @@ const struct drm_property_info plane_props[] = {
 		.enum_values = plane_color_range_enums,
 		.num_enum_values = WDRM_PLANE_COLOR_RANGE__COUNT,
 	},
+	[WDRM_PLANE_HOTSPOT_X] = { .name = "HOTSPOT_X" },
+	[WDRM_PLANE_HOTSPOT_Y] = { .name = "HOTSPOT_Y" },
 };
 
 struct drm_property_enum_info dpms_state_enums[] = {
@@ -1434,6 +1442,14 @@ drm_output_apply_state_atomic(struct drm_output_state *state,
 				      plane_state->dest_w);
 		ret |= plane_add_prop(req, plane, WDRM_PLANE_CRTC_H,
 				      plane_state->dest_h);
+		if (plane->type == WDRM_PLANE_TYPE_CURSOR &&
+		    plane->props[WDRM_PLANE_HOTSPOT_X].prop_id != 0 &&
+		    plane->props[WDRM_PLANE_HOTSPOT_Y].prop_id != 0) {
+			ret |= plane_add_prop(req, plane, WDRM_PLANE_HOTSPOT_X,
+					      plane_state->cursor_hotspot_x);
+			ret |= plane_add_prop(req, plane, WDRM_PLANE_HOTSPOT_Y,
+					      plane_state->cursor_hotspot_y);
+		}
 		if (plane->props[WDRM_PLANE_FB_DAMAGE_CLIPS].prop_id != 0)
 			ret |= plane_add_prop(req, plane, WDRM_PLANE_FB_DAMAGE_CLIPS,
 					      plane_state->damage_blob_id);
@@ -2029,11 +2045,19 @@ init_kms_caps(struct drm_device *device)
 	else
 		device->cursor_height = 64;
 
+	if (getenv("XV6_WESTON_SOFTWARE_CURSOR") &&
+	    strcmp(getenv("XV6_WESTON_SOFTWARE_CURSOR"), "0") != 0) {
+		device->cursors_are_broken = true;
+		weston_log("xv6: using software cursor rendering\n");
+	}
+
 	ret = drmSetClientCap(device->drm.fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
 	if (ret) {
 		weston_log("Error: drm card doesn't support universal planes!\n");
 		return -1;
 	}
+
+	drmSetClientCap(device->drm.fd, DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1);
 
 	ret = drmGetCap(device->drm.fd, DRM_CAP_CRTC_IN_VBLANK_EVENT, &cap);
 	if (ret != 0)
