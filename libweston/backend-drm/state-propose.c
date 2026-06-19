@@ -222,10 +222,6 @@ drm_output_prepare_cursor_paint_node(struct drm_output_state *output_state,
 	struct weston_view *ev = node->view;
 	struct drm_plane_state *plane_state;
 	const char *p_name = drm_output_get_plane_type_name(plane);
-	struct weston_seat *seat;
-	struct weston_pointer *pointer = NULL;
-	int32_t hotspot_x = 0;
-	int32_t hotspot_y = 0;
 
 	assert(!device->cursors_are_broken);
 	assert(plane);
@@ -273,26 +269,6 @@ drm_output_prepare_cursor_paint_node(struct drm_output_state *output_state,
 	plane_state->src_h = device->cursor_height << 16;
 	plane_state->dest_w = device->cursor_width;
 	plane_state->dest_h = device->cursor_height;
-	wl_list_for_each(seat, &b->compositor->seat_list, link) {
-		if (seat->pointer_state && seat->pointer_state->sprite == ev) {
-			pointer = seat->pointer_state;
-			break;
-		}
-	}
-	if (pointer) {
-		hotspot_x = pointer->hotspot.c.x;
-		hotspot_y = pointer->hotspot.c.y;
-	}
-	if (hotspot_x < 0)
-		hotspot_x = 0;
-	else if (hotspot_x >= device->cursor_width)
-		hotspot_x = device->cursor_width - 1;
-	if (hotspot_y < 0)
-		hotspot_y = 0;
-	else if (hotspot_y >= device->cursor_height)
-		hotspot_y = device->cursor_height - 1;
-	plane_state->cursor_hotspot_x = hotspot_x;
-	plane_state->cursor_hotspot_y = hotspot_y;
 
 	drm_debug(b, "\t\t\t\t[%s] provisionally assigned view %p to cursor\n",
 		  p_name, ev);

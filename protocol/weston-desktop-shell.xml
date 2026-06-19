@@ -114,37 +114,6 @@
       <arg name="position" type="uint"/>
     </request>
 
-    <request name="activate_task">
-      <description summary="activate or minimize a task-list entry">
-        Ask the shell to activate and raise the toplevel associated with the
-        given task id. If that task is already active, the shell may minimize
-        it instead. Task ids are private to this shell/client connection.
-      </description>
-      <arg name="id" type="uint"/>
-    </request>
-
-    <event name="task_added">
-      <description summary="a toplevel was mapped">
-        Advertise a mapped toplevel so the panel can expose a task-list entry.
-      </description>
-      <arg name="id" type="uint"/>
-      <arg name="title" type="string"/>
-    </event>
-
-    <event name="task_removed">
-      <description summary="a toplevel was unmapped">
-        Remove a task-list entry for a destroyed or unmapped toplevel.
-      </description>
-      <arg name="id" type="uint"/>
-    </event>
-
-    <event name="task_activated">
-      <description summary="a toplevel became active">
-        Mark the task-list entry associated with the active toplevel.
-      </description>
-      <arg name="id" type="uint"/>
-    </event>
-
   </interface>
 
   <interface name="weston_screensaver" version="1">

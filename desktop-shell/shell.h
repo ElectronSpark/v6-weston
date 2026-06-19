@@ -132,9 +132,6 @@ struct shell_surface {
 
 	bool destroying;
 	struct wl_list link;	/** desktop_shell::shsurf_list */
-	uint32_t task_id;
-	bool task_announced;
-	char *task_title;
 };
 
 struct shell_grab {
@@ -324,7 +321,6 @@ struct desktop_shell {
 	struct wl_list output_list;
 	struct wl_list seat_list;
 	struct wl_list shsurf_list;
-	uint32_t next_task_id;
 
 	enum weston_desktop_shell_panel_position panel_position;
 

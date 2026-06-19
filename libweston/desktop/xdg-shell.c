@@ -28,9 +28,6 @@
 
 #include <stdbool.h>
 #include <assert.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 
 #include <wayland-server.h>
 
@@ -54,45 +51,6 @@
 static const char *weston_desktop_xdg_toplevel_role = "xdg_toplevel";
 static const char *weston_desktop_xdg_popup_role = "xdg_popup";
 
-static bool
-xv6_xdg_cmdline_token_enabled(const char *token)
-{
-	const char *cmdline = getenv("XV6_KERNEL_CMDLINE");
-	size_t len;
-	const char *p;
-
-	if (!cmdline || !token || !token[0])
-		return false;
-
-	len = strlen(token);
-	p = cmdline;
-	while ((p = strstr(p, token)) != NULL) {
-		char before = p == cmdline ? ' ' : p[-1];
-		char after = p[len];
-
-		if ((before == ' ' || before == '\t' || before == '\n') &&
-		    (after == '\0' || after == ' ' || after == '\t' ||
-		     after == '\n' || after == '=')) {
-			if (after == '=' && p[len + 1] == '0')
-				return false;
-			return true;
-		}
-		p += len;
-	}
-
-	return false;
-}
-
-static bool
-xv6_chromium_xdg_trace_enabled(void)
-{
-	static int cached = -1;
-
-	if (cached < 0)
-		cached = xv6_xdg_cmdline_token_enabled("host_chromium_surface_trace");
-	return cached != 0;
-}
-
 struct weston_desktop_xdg_positioner {
 	struct weston_desktop *desktop;
 	struct weston_desktop_client *client;
@@ -112,21 +70,6 @@ enum weston_desktop_xdg_surface_role {
 	WESTON_DESKTOP_XDG_SURFACE_ROLE_POPUP,
 };
 
-static const char *
-xv6_xdg_surface_role_name(enum weston_desktop_xdg_surface_role role)
-{
-	switch (role) {
-	case WESTON_DESKTOP_XDG_SURFACE_ROLE_NONE:
-		return "none";
-	case WESTON_DESKTOP_XDG_SURFACE_ROLE_TOPLEVEL:
-		return "toplevel";
-	case WESTON_DESKTOP_XDG_SURFACE_ROLE_POPUP:
-		return "popup";
-	}
-
-	return "unknown";
-}
-
 struct weston_desktop_xdg_surface {
 	struct wl_resource *resource;
 	struct weston_desktop *desktop;
@@ -142,41 +85,6 @@ struct weston_desktop_xdg_surface {
 
 	enum weston_desktop_xdg_surface_role role;
 };
-
-static void
-xv6_log_xdg_surface_state(const char *event,
-			  struct weston_desktop_xdg_surface *surface)
-{
-	struct weston_surface *wsurface;
-	struct weston_geometry geometry = { 0 };
-	const char *title = NULL;
-	const char *app_id = NULL;
-
-	if (!xv6_chromium_xdg_trace_enabled() || !surface)
-		return;
-
-	wsurface = surface->surface;
-	if (surface->desktop_surface) {
-		geometry = weston_desktop_surface_get_geometry(surface->desktop_surface);
-		title = weston_desktop_surface_get_title(surface->desktop_surface);
-		app_id = weston_desktop_surface_get_app_id(surface->desktop_surface);
-	}
-
-	weston_log("[xv6-chromium-xdg] %s role=%s committed=%d configured=%d "
-		   "content=%d mapped=%d size=%dx%d geometry=%d,%d %dx%d "
-		   "app_id=%s title=%s\n",
-		   event,
-		   xv6_xdg_surface_role_name(surface->role),
-		   surface->committed,
-		   surface->configured,
-		   wsurface ? weston_surface_has_content(wsurface) : 0,
-		   wsurface ? weston_surface_is_mapped(wsurface) : 0,
-		   wsurface ? wsurface->width : 0,
-		   wsurface ? wsurface->height : 0,
-		   geometry.x, geometry.y, geometry.width, geometry.height,
-		   app_id ? app_id : "(null)",
-		   title ? title : "(null)");
-}
 
 struct weston_desktop_xdg_surface_configure {
 	struct wl_list link; /* weston_desktop_xdg_surface::configure_list */
@@ -233,74 +141,6 @@ struct weston_desktop_xdg_popup {
 	MAX(sizeof(struct weston_desktop_xdg_toplevel), \
 	    sizeof(struct weston_desktop_xdg_popup))
 #define weston_desktop_surface_configure_biggest_size weston_desktop_surface_role_biggest_size
-
-static void
-xv6_log_xdg_popup_geometry(const char *event,
-			   struct weston_desktop_xdg_popup *popup,
-			   const struct weston_desktop_xdg_positioner *positioner)
-{
-	struct weston_desktop_surface *dsurface;
-	struct weston_desktop_surface *parent_dsurface = NULL;
-	struct weston_surface *wsurface = NULL;
-	struct weston_surface *parent_wsurface = NULL;
-	struct weston_geometry surface_geometry = { 0 };
-	struct weston_geometry parent_geometry = { 0 };
-
-	if (!xv6_chromium_xdg_trace_enabled() || !popup)
-		return;
-
-	dsurface = popup->base.desktop_surface;
-	if (dsurface) {
-		wsurface = weston_desktop_surface_get_surface(dsurface);
-		surface_geometry = weston_desktop_surface_get_geometry(dsurface);
-	}
-	if (popup->parent && popup->parent->desktop_surface) {
-		parent_dsurface = popup->parent->desktop_surface;
-		parent_wsurface = weston_desktop_surface_get_surface(parent_dsurface);
-		parent_geometry = weston_desktop_surface_get_geometry(parent_dsurface);
-	}
-
-	if (positioner) {
-		weston_log("[xv6-chromium-xdg-popup] %s popup=%d,%d %dx%d "
-			   "surface_size=%dx%d surface_geometry=%d,%d %dx%d "
-			   "parent_size=%dx%d parent_geometry=%d,%d %dx%d "
-			   "positioner_size=%dx%d anchor_rect=%d,%d %dx%d "
-			   "anchor=%u gravity=%u constraint=%u offset=%.3f,%.3f\n",
-			   event,
-			   popup->geometry.x, popup->geometry.y,
-			   popup->geometry.width, popup->geometry.height,
-			   wsurface ? wsurface->width : 0,
-			   wsurface ? wsurface->height : 0,
-			   surface_geometry.x, surface_geometry.y,
-			   surface_geometry.width, surface_geometry.height,
-			   parent_wsurface ? parent_wsurface->width : 0,
-			   parent_wsurface ? parent_wsurface->height : 0,
-			   parent_geometry.x, parent_geometry.y,
-			   parent_geometry.width, parent_geometry.height,
-			   positioner->size.width, positioner->size.height,
-			   positioner->anchor_rect.x, positioner->anchor_rect.y,
-			   positioner->anchor_rect.width,
-			   positioner->anchor_rect.height,
-			   positioner->anchor, positioner->gravity,
-			   positioner->constraint_adjustment,
-			   positioner->offset.x, positioner->offset.y);
-	} else {
-		weston_log("[xv6-chromium-xdg-popup] %s popup=%d,%d %dx%d "
-			   "surface_size=%dx%d surface_geometry=%d,%d %dx%d "
-			   "parent_size=%dx%d parent_geometry=%d,%d %dx%d\n",
-			   event,
-			   popup->geometry.x, popup->geometry.y,
-			   popup->geometry.width, popup->geometry.height,
-			   wsurface ? wsurface->width : 0,
-			   wsurface ? wsurface->height : 0,
-			   surface_geometry.x, surface_geometry.y,
-			   surface_geometry.width, surface_geometry.height,
-			   parent_wsurface ? parent_wsurface->width : 0,
-			   parent_wsurface ? parent_wsurface->height : 0,
-			   parent_geometry.x, parent_geometry.y,
-			   parent_geometry.width, parent_geometry.height);
-	}
-}
 
 static bool
 intersect_rectangles(struct weston_geometry *dst,
@@ -591,30 +431,17 @@ is_geometry_satisfied(struct weston_view *parent_view,
 	return is_satisfied;
 }
 
-static int64_t
-geometry_area(const struct weston_geometry *geometry)
-{
-	if (geometry->width <= 0 || geometry->height <= 0)
-		return 0;
-	return (int64_t)geometry->width * geometry->height;
-}
-
-static bool
+static void
 try_flip_position(struct weston_desktop_surface *surface,
 		  struct weston_view *parent_view,
 		  struct weston_output *output,
 		  struct weston_geometry *geometry,
 		  struct weston_desktop_xdg_positioner *positioner,
-		  enum xdg_positioner_constraint_adjustment constraint_adjustment,
-		  struct weston_geometry *intersection)
+		  enum xdg_positioner_constraint_adjustment constraint_adjustment)
 {
 	struct weston_desktop_xdg_positioner flipped_positioner = *positioner;
 	struct weston_geometry flipped_geometry;
 	struct weston_geometry flipped_intersection;
-	struct weston_geometry current_intersection;
-	int64_t current_area;
-	int64_t flipped_area;
-	bool flipped_satisfied;
 
 	switch (constraint_adjustment) {
 	case XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X:
@@ -628,17 +455,8 @@ try_flip_position(struct weston_desktop_surface *surface,
 	}
 
 	flipped_geometry = process_positioner(&flipped_positioner);
-	flipped_satisfied = is_geometry_satisfied(parent_view,
-						 &flipped_geometry,
-						 output,
-						 &flipped_intersection);
-	is_geometry_satisfied(parent_view, geometry, output,
-			      &current_intersection);
-	current_area = geometry_area(&current_intersection);
-	flipped_area = geometry_area(&flipped_intersection);
-
-	if (!flipped_satisfied && flipped_area <= current_area)
-		return false;
+	is_geometry_satisfied(parent_view, &flipped_geometry, output,
+			      &flipped_intersection);
 
 	if (constraint_adjustment ==
 	    XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X) {
@@ -649,9 +467,6 @@ try_flip_position(struct weston_desktop_surface *surface,
 		*positioner = flipped_positioner;
 		geometry->y = flipped_geometry.y;
 	}
-
-	*intersection = flipped_intersection;
-	return true;
 }
 
 static void
@@ -681,8 +496,7 @@ constrain_to_output(struct weston_desktop_surface *surface,
 				  output,
 				  geometry,
 				  positioner,
-				  XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X,
-				  &intersection);
+				  XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X);
 	}
 	if (geometry->height != intersection.height &&
 	    (positioner->constraint_adjustment &
@@ -692,8 +506,7 @@ constrain_to_output(struct weston_desktop_surface *surface,
 				  output,
 				  geometry,
 				  positioner,
-				  XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y,
-				  &intersection);
+				  XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y);
 	}
 
 	if (is_geometry_satisfied(parent_view, geometry, output, &intersection))
@@ -894,7 +707,6 @@ weston_desktop_xdg_toplevel_ensure_added(struct weston_desktop_xdg_toplevel *top
 	if (toplevel->added)
 		return;
 
-	xv6_log_xdg_surface_state("ensure-added", &toplevel->base);
 	weston_desktop_api_surface_added(toplevel->base.desktop,
 					 toplevel->base.desktop_surface);
 	weston_desktop_xdg_surface_schedule_configure(&toplevel->base);
@@ -928,8 +740,6 @@ weston_desktop_xdg_toplevel_protocol_set_title(struct wl_client *wl_client,
 		wl_resource_get_user_data(resource);
 
 	weston_desktop_surface_set_title(toplevel, title);
-	xv6_log_xdg_surface_state("set-title",
-				  weston_desktop_surface_get_implementation_data(toplevel));
 }
 
 static void
@@ -941,8 +751,6 @@ weston_desktop_xdg_toplevel_protocol_set_app_id(struct wl_client *wl_client,
 		wl_resource_get_user_data(resource);
 
 	weston_desktop_surface_set_app_id(toplevel, app_id);
-	xv6_log_xdg_surface_state("set-app-id",
-				  weston_desktop_surface_get_implementation_data(toplevel));
 }
 
 static void
@@ -1113,7 +921,6 @@ weston_desktop_xdg_toplevel_protocol_set_fullscreen(struct wl_client *wl_client,
 			output = head->output;
 	}
 
-	xv6_log_xdg_surface_state("protocol-set-fullscreen", &toplevel->base);
 	weston_desktop_xdg_toplevel_ensure_added(toplevel);
 	weston_desktop_api_fullscreen_requested(toplevel->base.desktop, dsurface,
 						true, output);
@@ -1128,7 +935,6 @@ weston_desktop_xdg_toplevel_protocol_unset_fullscreen(struct wl_client *wl_clien
 	struct weston_desktop_xdg_toplevel *toplevel =
 		weston_desktop_surface_get_implementation_data(dsurface);
 
-	xv6_log_xdg_surface_state("protocol-unset-fullscreen", &toplevel->base);
 	weston_desktop_xdg_toplevel_ensure_added(toplevel);
 	weston_desktop_api_fullscreen_requested(toplevel->base.desktop, dsurface,
 						false, NULL);
@@ -1153,35 +959,9 @@ weston_desktop_xdg_toplevel_send_configure(struct weston_desktop_xdg_toplevel *t
 {
 	uint32_t *s;
 	struct wl_array states;
-	int32_t width, height;
-	const char *app_id = NULL;
 
 	configure->state = toplevel->pending.state;
 	configure->size = toplevel->pending.size;
-	width = toplevel->pending.size.width;
-	height = toplevel->pending.size.height;
-	if (toplevel->base.desktop_surface)
-		app_id = weston_desktop_surface_get_app_id(toplevel->base.desktop_surface);
-	if (xv6_chromium_xdg_trace_enabled() &&
-	    app_id && strcmp(app_id, "chromium-browser") == 0 &&
-	    width == 0 && height == 0) {
-		width = 1024;
-		height = 640;
-		configure->size.width = width;
-		configure->size.height = height;
-	}
-	if (xv6_chromium_xdg_trace_enabled() &&
-	    app_id && strcmp(app_id, "chromium-browser") == 0) {
-		weston_log("[xv6-chromium-xdg] send-toplevel-configure "
-			   "width=%d height=%d pending_fullscreen=%d "
-			   "pending_maximized=%d current_fullscreen=%d "
-			   "current_maximized=%d\n",
-			   width, height,
-			   toplevel->pending.state.fullscreen,
-			   toplevel->pending.state.maximized,
-			   toplevel->current.state.fullscreen,
-			   toplevel->current.state.maximized);
-	}
 
 	wl_array_init(&states);
 	if (toplevel->pending.state.maximized) {
@@ -1226,8 +1006,8 @@ weston_desktop_xdg_toplevel_send_configure(struct weston_desktop_xdg_toplevel *t
 	}
 
 	xdg_toplevel_send_configure(toplevel->resource,
-				    width,
-				    height,
+				    toplevel->pending.size.width,
+				    toplevel->pending.size.height,
 				    &states);
 
 	wl_array_release(&states);
@@ -1304,13 +1084,11 @@ weston_desktop_xdg_toplevel_committed(struct weston_desktop_xdg_toplevel *toplev
 		weston_desktop_surface_get_surface(toplevel->base.desktop_surface);
 
 	if (!weston_surface_has_content(wsurface) && !toplevel->added) {
-		xv6_log_xdg_surface_state("toplevel-commit-empty-first", &toplevel->base);
 		weston_desktop_xdg_toplevel_ensure_added(toplevel);
 		return;
 	}
 
 	if (!weston_surface_has_content(wsurface)) {
-		xv6_log_xdg_surface_state("toplevel-commit-empty", &toplevel->base);
 		if (weston_surface_is_unmapping(wsurface))
 			weston_desktop_api_committed(toplevel->base.desktop,
 				toplevel->base.desktop_surface, buf_offset);
@@ -1360,7 +1138,6 @@ weston_desktop_xdg_toplevel_committed(struct weston_desktop_xdg_toplevel *toplev
 	toplevel->current.min_size = toplevel->next.min_size;
 	toplevel->current.max_size = toplevel->next.max_size;
 
-	xv6_log_xdg_surface_state("toplevel-commit-content", &toplevel->base);
 	weston_desktop_api_committed(toplevel->base.desktop,
 				     toplevel->base.desktop_surface,
 				     buf_offset);
@@ -1574,7 +1351,6 @@ weston_desktop_xdg_popup_protocol_reposition(struct wl_client *wl_client,
 		weston_desktop_xdg_positioner_get_geometry(positioner,
 							   dsurface,
 							   parent_dsurface);
-	xv6_log_xdg_popup_geometry("reposition", popup, positioner);
 	popup->pending_reposition = true;
 	popup->pending_reposition_token = token;
 	weston_desktop_xdg_surface_schedule_configure(&popup->base);
@@ -1588,7 +1364,6 @@ weston_desktop_xdg_popup_send_configure(struct weston_desktop_xdg_popup *popup)
 		xdg_popup_send_repositioned(popup->resource,
 					    popup->pending_reposition_token);
 	}
-	xv6_log_xdg_popup_geometry("send-configure", popup, NULL);
 	xdg_popup_send_configure(popup->resource,
 				 popup->geometry.x,
 				 popup->geometry.y,
@@ -1612,7 +1387,6 @@ weston_desktop_xdg_popup_committed(struct weston_desktop_xdg_popup *popup)
 
 	weston_desktop_xdg_popup_update_position(popup->base.desktop_surface,
 						 popup);
-	xv6_log_xdg_popup_geometry("committed", popup, NULL);
 
 	if (!weston_surface_is_mapped(wsurface) &&
 	    weston_surface_has_content(wsurface)) {
@@ -1636,7 +1410,6 @@ weston_desktop_xdg_popup_update_position(struct weston_desktop_surface *dsurface
 	offset = weston_coord_surface(popup->geometry.x,
 				      popup->geometry.y,
 				      popup->parent->surface);
-	xv6_log_xdg_popup_geometry("update-position", popup, NULL);
 	weston_desktop_surface_set_relative_to(popup->base.desktop_surface,
 					       parent_dsurface,
 					       offset,
@@ -1737,12 +1510,10 @@ weston_desktop_xdg_surface_send_configure(void *user_data)
 		assert(0 && "not reached");
 		break;
 	case WESTON_DESKTOP_XDG_SURFACE_ROLE_TOPLEVEL:
-		xv6_log_xdg_surface_state("send-configure", surface);
 		weston_desktop_xdg_toplevel_send_configure((struct weston_desktop_xdg_toplevel *) surface,
 							   (struct weston_desktop_xdg_toplevel_configure *) configure);
 		break;
 	case WESTON_DESKTOP_XDG_SURFACE_ROLE_POPUP:
-		xv6_log_xdg_surface_state("send-popup-configure", surface);
 		weston_desktop_xdg_popup_send_configure((struct weston_desktop_xdg_popup *) surface);
 		break;
 	}
@@ -1871,7 +1642,6 @@ weston_desktop_xdg_surface_protocol_get_toplevel(struct wl_client *wl_client,
 		return;
 
 	toplevel->base.role = WESTON_DESKTOP_XDG_SURFACE_ROLE_TOPLEVEL;
-	xv6_log_xdg_surface_state("get-toplevel", &toplevel->base);
 
 	if (wl_resource_get_version(toplevel->resource) >=
 	    XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION) {
@@ -1970,7 +1740,6 @@ weston_desktop_xdg_surface_protocol_get_popup(struct wl_client *wl_client,
 		weston_desktop_xdg_positioner_get_geometry(positioner,
 							   dsurface,
 							   parent_surface);
-	xv6_log_xdg_popup_geometry("get-popup", popup, positioner);
 
 	offset = weston_coord_surface(popup->geometry.x,
 				      popup->geometry.y,
@@ -2068,7 +1837,6 @@ weston_desktop_xdg_surface_protocol_ack_configure(struct wl_client *wl_client,
 	}
 
 	surface->configured = true;
-	xv6_log_xdg_surface_state("ack-configure", surface);
 
 	switch (surface->role) {
 	case WESTON_DESKTOP_XDG_SURFACE_ROLE_NONE:
@@ -2108,7 +1876,6 @@ weston_desktop_xdg_surface_committed(struct weston_desktop_surface *dsurface,
 	if (!weston_destop_xdg_surface_resource_available(surface))
 		return;
 
-	xv6_log_xdg_surface_state("surface-committed", surface);
 	if (weston_surface_has_content(wsurface) && !surface->configured) {
 		wl_resource_post_error(surface->resource,
 				       XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER,
@@ -2322,8 +2089,6 @@ weston_desktop_xdg_shell_protocol_get_xdg_surface(struct wl_client *wl_client,
 						    id, weston_desktop_xdg_surface_resource_destroy);
 	if (surface->resource == NULL)
 		return;
-
-	xv6_log_xdg_surface_state("get-xdg-surface", surface);
 }
 
 static void

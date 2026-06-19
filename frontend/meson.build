@@ -46,7 +46,7 @@ exe_weston = executable(
 	'executable.c',
 	include_directories: common_inc,
 	dependencies: dep_libexec_weston,
-	install_rpath: '$ORIGIN/../lib/weston:$ORIGIN/../lib',
+	install_rpath: dir_module_weston,
 	install: true
 )
 install_headers('weston.h', subdir: 'weston')
