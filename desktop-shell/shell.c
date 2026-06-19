@@ -2101,11 +2101,14 @@ xv6_log_desktop_surface_state(const char *event,
 	title = weston_desktop_surface_get_title(desktop_surface);
 	app_id = weston_desktop_surface_get_app_id(desktop_surface);
 	weston_log("[xv6-chromium-surface] %s pid=%d mapped=%d content=%d "
-		   "size=%dx%d geometry=%d,%d %dx%d app_id=%s title=%s\n",
+		   "fullscreen=%d maximized=%d size=%dx%d geometry=%d,%d %dx%d "
+		   "app_id=%s title=%s\n",
 		   event,
 		   weston_desktop_surface_get_pid(desktop_surface),
 		   weston_surface_is_mapped(surface),
 		   weston_surface_has_content(surface),
+		   weston_desktop_surface_get_fullscreen(desktop_surface),
+		   weston_desktop_surface_get_maximized(desktop_surface),
 		   surface->width, surface->height,
 		   geometry.x, geometry.y, geometry.width, geometry.height,
 		   app_id ? app_id : "(null)",
@@ -2490,6 +2493,10 @@ set_fullscreen(struct shell_surface *shsurf, bool fullscreen,
 	struct weston_surface *surface =
 		weston_desktop_surface_get_surface(shsurf->desktop_surface);
 
+	xv6_log_desktop_surface_state(fullscreen ?
+				      "set-fullscreen-request" :
+				      "unset-fullscreen-request",
+				      desktop_surface);
 	weston_desktop_surface_set_fullscreen(desktop_surface, fullscreen);
 	if (fullscreen) {
 		/* handle clients launching in fullscreen */
@@ -2526,6 +2533,10 @@ set_fullscreen(struct shell_surface *shsurf, bool fullscreen,
 		}
 		weston_desktop_surface_set_size(shsurf->desktop_surface, width, height);
 	}
+	xv6_log_desktop_surface_state(fullscreen ?
+				      "set-fullscreen-configured" :
+				      "unset-fullscreen-configured",
+				      desktop_surface);
 
 }
 

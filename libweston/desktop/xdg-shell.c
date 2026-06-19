@@ -1113,6 +1113,7 @@ weston_desktop_xdg_toplevel_protocol_set_fullscreen(struct wl_client *wl_client,
 			output = head->output;
 	}
 
+	xv6_log_xdg_surface_state("protocol-set-fullscreen", &toplevel->base);
 	weston_desktop_xdg_toplevel_ensure_added(toplevel);
 	weston_desktop_api_fullscreen_requested(toplevel->base.desktop, dsurface,
 						true, output);
@@ -1127,6 +1128,7 @@ weston_desktop_xdg_toplevel_protocol_unset_fullscreen(struct wl_client *wl_clien
 	struct weston_desktop_xdg_toplevel *toplevel =
 		weston_desktop_surface_get_implementation_data(dsurface);
 
+	xv6_log_xdg_surface_state("protocol-unset-fullscreen", &toplevel->base);
 	weston_desktop_xdg_toplevel_ensure_added(toplevel);
 	weston_desktop_api_fullscreen_requested(toplevel->base.desktop, dsurface,
 						false, NULL);
@@ -1167,6 +1169,18 @@ weston_desktop_xdg_toplevel_send_configure(struct weston_desktop_xdg_toplevel *t
 		height = 640;
 		configure->size.width = width;
 		configure->size.height = height;
+	}
+	if (xv6_chromium_xdg_trace_enabled() &&
+	    app_id && strcmp(app_id, "chromium-browser") == 0) {
+		weston_log("[xv6-chromium-xdg] send-toplevel-configure "
+			   "width=%d height=%d pending_fullscreen=%d "
+			   "pending_maximized=%d current_fullscreen=%d "
+			   "current_maximized=%d\n",
+			   width, height,
+			   toplevel->pending.state.fullscreen,
+			   toplevel->pending.state.maximized,
+			   toplevel->current.state.fullscreen,
+			   toplevel->current.state.maximized);
 	}
 
 	wl_array_init(&states);
