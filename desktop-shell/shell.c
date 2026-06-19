@@ -2802,9 +2802,11 @@ desktop_surface_get_position(struct weston_desktop_surface *surface,
 			     void *shell_)
 {
 	struct shell_surface *shsurf = weston_desktop_surface_get_user_data(surface);
+	struct weston_coord_global pos;
 
-	*x = shsurf->view->geometry.pos_offset.x;
-	*y = shsurf->view->geometry.pos_offset.y;
+	pos = weston_view_get_pos_offset_global(shsurf->view);
+	*x = pos.c.x;
+	*y = pos.c.y;
 }
 
 static const struct weston_desktop_api shell_desktop_api = {

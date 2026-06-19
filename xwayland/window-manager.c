@@ -158,6 +158,7 @@ struct weston_wm_window {
 	struct weston_wm_window *transient_for;
 	uint32_t protocols;
 	xcb_atom_t type;
+	int type_inactive;
 	int width, height;
 	struct weston_coord_global pos;
 	bool pos_dirty;
@@ -531,7 +532,7 @@ weston_wm_window_read_properties(struct weston_wm_window *window)
 	void *p;
 	uint32_t *xid;
 	xcb_atom_t *atom;
-	uint32_t i;
+	uint32_t i, j;
 	char name[1024];
 
 	if (!window->properties_dirty)
@@ -550,6 +551,8 @@ weston_wm_window_read_properties(struct weston_wm_window *window)
 	window->motif_hints.flags = 0;
 	window->delete_window = 0;
 	window->take_focus = 0;
+	window->type = XCB_ATOM_NONE;
+	window->type_inactive = 0;
 
 	for (i = 0; i < ARRAY_LENGTH(props); i++)  {
 		reply = xcb_get_property_reply(wm->conn, cookie[i], NULL);
@@ -585,14 +588,30 @@ weston_wm_window_read_properties(struct weston_wm_window *window)
 		case XCB_ATOM_CARDINAL:
 		case XCB_ATOM_ATOM:
 			atom = xcb_get_property_value(reply);
-			*(xcb_atom_t *) p = *atom;
+			if (props[i].atom == wm->atom.net_wm_window_type) {
+				for (j = 0; j < reply->value_len; j++) {
+					if (j == 0)
+						window->type = atom[j];
+
+					if (atom[j] == wm->atom.net_wm_window_type_tooltip ||
+					    atom[j] == wm->atom.net_wm_window_type_menu ||
+					    atom[j] == wm->atom.net_wm_window_type_dropdown ||
+					    atom[j] == wm->atom.net_wm_window_type_dnd ||
+					    atom[j] == wm->atom.net_wm_window_type_combo ||
+					    atom[j] == wm->atom.net_wm_window_type_popup ||
+					    atom[j] == wm->atom.net_wm_window_type_utility)
+						window->type_inactive = 1;
+				}
+			} else {
+				*(xcb_atom_t *) p = *atom;
+			}
 			break;
 		case TYPE_WM_PROTOCOLS:
 			atom = xcb_get_property_value(reply);
-			for (i = 0; i < reply->value_len; i++)
-				if (atom[i] == wm->atom.wm_delete_window) {
+			for (j = 0; j < reply->value_len; j++)
+				if (atom[j] == wm->atom.wm_delete_window) {
 					window->delete_window = 1;
-				} else if (atom[i] == wm->atom.wm_take_focus) {
+				} else if (atom[j] == wm->atom.wm_take_focus) {
 					window->take_focus = 1;
 				}
 			break;
@@ -608,12 +627,12 @@ weston_wm_window_read_properties(struct weston_wm_window *window)
 		case TYPE_NET_WM_STATE:
 			window->fullscreen = 0;
 			atom = xcb_get_property_value(reply);
-			for (i = 0; i < reply->value_len; i++) {
-				if (atom[i] == wm->atom.net_wm_state_fullscreen)
+			for (j = 0; j < reply->value_len; j++) {
+				if (atom[j] == wm->atom.net_wm_state_fullscreen)
 					window->fullscreen = 1;
-				if (atom[i] == wm->atom.net_wm_state_maximized_vert)
+				if (atom[j] == wm->atom.net_wm_state_maximized_vert)
 					window->maximized_vert = 1;
-				if (atom[i] == wm->atom.net_wm_state_maximized_horz)
+				if (atom[j] == wm->atom.net_wm_state_maximized_horz)
 					window->maximized_horz = 1;
 			}
 			break;
@@ -3360,7 +3379,9 @@ weston_wm_window_type_inactive(struct weston_wm_window *window)
 {
 	struct weston_wm *wm = window->wm;
 
-	return window->type == wm->atom.net_wm_window_type_tooltip ||
+	return window->type_inactive ||
+	       window->type == wm->atom.net_wm_window_type_tooltip ||
+	       window->type == wm->atom.net_wm_window_type_menu ||
 	       window->type == wm->atom.net_wm_window_type_dropdown ||
 	       window->type == wm->atom.net_wm_window_type_dnd ||
 	       window->type == wm->atom.net_wm_window_type_combo ||

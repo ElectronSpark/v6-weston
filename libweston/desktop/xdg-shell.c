@@ -28,6 +28,7 @@
 
 #include <stdbool.h>
 #include <assert.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -232,6 +233,74 @@ struct weston_desktop_xdg_popup {
 	MAX(sizeof(struct weston_desktop_xdg_toplevel), \
 	    sizeof(struct weston_desktop_xdg_popup))
 #define weston_desktop_surface_configure_biggest_size weston_desktop_surface_role_biggest_size
+
+static void
+xv6_log_xdg_popup_geometry(const char *event,
+			   struct weston_desktop_xdg_popup *popup,
+			   const struct weston_desktop_xdg_positioner *positioner)
+{
+	struct weston_desktop_surface *dsurface;
+	struct weston_desktop_surface *parent_dsurface = NULL;
+	struct weston_surface *wsurface = NULL;
+	struct weston_surface *parent_wsurface = NULL;
+	struct weston_geometry surface_geometry = { 0 };
+	struct weston_geometry parent_geometry = { 0 };
+
+	if (!xv6_chromium_xdg_trace_enabled() || !popup)
+		return;
+
+	dsurface = popup->base.desktop_surface;
+	if (dsurface) {
+		wsurface = weston_desktop_surface_get_surface(dsurface);
+		surface_geometry = weston_desktop_surface_get_geometry(dsurface);
+	}
+	if (popup->parent && popup->parent->desktop_surface) {
+		parent_dsurface = popup->parent->desktop_surface;
+		parent_wsurface = weston_desktop_surface_get_surface(parent_dsurface);
+		parent_geometry = weston_desktop_surface_get_geometry(parent_dsurface);
+	}
+
+	if (positioner) {
+		weston_log("[xv6-chromium-xdg-popup] %s popup=%d,%d %dx%d "
+			   "surface_size=%dx%d surface_geometry=%d,%d %dx%d "
+			   "parent_size=%dx%d parent_geometry=%d,%d %dx%d "
+			   "positioner_size=%dx%d anchor_rect=%d,%d %dx%d "
+			   "anchor=%u gravity=%u constraint=%u offset=%.3f,%.3f\n",
+			   event,
+			   popup->geometry.x, popup->geometry.y,
+			   popup->geometry.width, popup->geometry.height,
+			   wsurface ? wsurface->width : 0,
+			   wsurface ? wsurface->height : 0,
+			   surface_geometry.x, surface_geometry.y,
+			   surface_geometry.width, surface_geometry.height,
+			   parent_wsurface ? parent_wsurface->width : 0,
+			   parent_wsurface ? parent_wsurface->height : 0,
+			   parent_geometry.x, parent_geometry.y,
+			   parent_geometry.width, parent_geometry.height,
+			   positioner->size.width, positioner->size.height,
+			   positioner->anchor_rect.x, positioner->anchor_rect.y,
+			   positioner->anchor_rect.width,
+			   positioner->anchor_rect.height,
+			   positioner->anchor, positioner->gravity,
+			   positioner->constraint_adjustment,
+			   positioner->offset.x, positioner->offset.y);
+	} else {
+		weston_log("[xv6-chromium-xdg-popup] %s popup=%d,%d %dx%d "
+			   "surface_size=%dx%d surface_geometry=%d,%d %dx%d "
+			   "parent_size=%dx%d parent_geometry=%d,%d %dx%d\n",
+			   event,
+			   popup->geometry.x, popup->geometry.y,
+			   popup->geometry.width, popup->geometry.height,
+			   wsurface ? wsurface->width : 0,
+			   wsurface ? wsurface->height : 0,
+			   surface_geometry.x, surface_geometry.y,
+			   surface_geometry.width, surface_geometry.height,
+			   parent_wsurface ? parent_wsurface->width : 0,
+			   parent_wsurface ? parent_wsurface->height : 0,
+			   parent_geometry.x, parent_geometry.y,
+			   parent_geometry.width, parent_geometry.height);
+	}
+}
 
 static bool
 intersect_rectangles(struct weston_geometry *dst,
@@ -522,17 +591,30 @@ is_geometry_satisfied(struct weston_view *parent_view,
 	return is_satisfied;
 }
 
-static void
+static int64_t
+geometry_area(const struct weston_geometry *geometry)
+{
+	if (geometry->width <= 0 || geometry->height <= 0)
+		return 0;
+	return (int64_t)geometry->width * geometry->height;
+}
+
+static bool
 try_flip_position(struct weston_desktop_surface *surface,
 		  struct weston_view *parent_view,
 		  struct weston_output *output,
 		  struct weston_geometry *geometry,
 		  struct weston_desktop_xdg_positioner *positioner,
-		  enum xdg_positioner_constraint_adjustment constraint_adjustment)
+		  enum xdg_positioner_constraint_adjustment constraint_adjustment,
+		  struct weston_geometry *intersection)
 {
 	struct weston_desktop_xdg_positioner flipped_positioner = *positioner;
 	struct weston_geometry flipped_geometry;
 	struct weston_geometry flipped_intersection;
+	struct weston_geometry current_intersection;
+	int64_t current_area;
+	int64_t flipped_area;
+	bool flipped_satisfied;
 
 	switch (constraint_adjustment) {
 	case XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X:
@@ -546,8 +628,17 @@ try_flip_position(struct weston_desktop_surface *surface,
 	}
 
 	flipped_geometry = process_positioner(&flipped_positioner);
-	is_geometry_satisfied(parent_view, &flipped_geometry, output,
-			      &flipped_intersection);
+	flipped_satisfied = is_geometry_satisfied(parent_view,
+						 &flipped_geometry,
+						 output,
+						 &flipped_intersection);
+	is_geometry_satisfied(parent_view, geometry, output,
+			      &current_intersection);
+	current_area = geometry_area(&current_intersection);
+	flipped_area = geometry_area(&flipped_intersection);
+
+	if (!flipped_satisfied && flipped_area <= current_area)
+		return false;
 
 	if (constraint_adjustment ==
 	    XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X) {
@@ -558,6 +649,9 @@ try_flip_position(struct weston_desktop_surface *surface,
 		*positioner = flipped_positioner;
 		geometry->y = flipped_geometry.y;
 	}
+
+	*intersection = flipped_intersection;
+	return true;
 }
 
 static void
@@ -587,7 +681,8 @@ constrain_to_output(struct weston_desktop_surface *surface,
 				  output,
 				  geometry,
 				  positioner,
-				  XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X);
+				  XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X,
+				  &intersection);
 	}
 	if (geometry->height != intersection.height &&
 	    (positioner->constraint_adjustment &
@@ -597,7 +692,8 @@ constrain_to_output(struct weston_desktop_surface *surface,
 				  output,
 				  geometry,
 				  positioner,
-				  XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y);
+				  XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y,
+				  &intersection);
 	}
 
 	if (is_geometry_satisfied(parent_view, geometry, output, &intersection))
@@ -1464,6 +1560,7 @@ weston_desktop_xdg_popup_protocol_reposition(struct wl_client *wl_client,
 		weston_desktop_xdg_positioner_get_geometry(positioner,
 							   dsurface,
 							   parent_dsurface);
+	xv6_log_xdg_popup_geometry("reposition", popup, positioner);
 	popup->pending_reposition = true;
 	popup->pending_reposition_token = token;
 	weston_desktop_xdg_surface_schedule_configure(&popup->base);
@@ -1477,6 +1574,7 @@ weston_desktop_xdg_popup_send_configure(struct weston_desktop_xdg_popup *popup)
 		xdg_popup_send_repositioned(popup->resource,
 					    popup->pending_reposition_token);
 	}
+	xv6_log_xdg_popup_geometry("send-configure", popup, NULL);
 	xdg_popup_send_configure(popup->resource,
 				 popup->geometry.x,
 				 popup->geometry.y,
@@ -1500,6 +1598,7 @@ weston_desktop_xdg_popup_committed(struct weston_desktop_xdg_popup *popup)
 
 	weston_desktop_xdg_popup_update_position(popup->base.desktop_surface,
 						 popup);
+	xv6_log_xdg_popup_geometry("committed", popup, NULL);
 
 	if (!weston_surface_is_mapped(wsurface) &&
 	    weston_surface_has_content(wsurface)) {
@@ -1523,6 +1622,7 @@ weston_desktop_xdg_popup_update_position(struct weston_desktop_surface *dsurface
 	offset = weston_coord_surface(popup->geometry.x,
 				      popup->geometry.y,
 				      popup->parent->surface);
+	xv6_log_xdg_popup_geometry("update-position", popup, NULL);
 	weston_desktop_surface_set_relative_to(popup->base.desktop_surface,
 					       parent_dsurface,
 					       offset,
@@ -1856,6 +1956,7 @@ weston_desktop_xdg_surface_protocol_get_popup(struct wl_client *wl_client,
 		weston_desktop_xdg_positioner_get_geometry(positioner,
 							   dsurface,
 							   parent_surface);
+	xv6_log_xdg_popup_geometry("get-popup", popup, positioner);
 
 	offset = weston_coord_surface(popup->geometry.x,
 				      popup->geometry.y,
