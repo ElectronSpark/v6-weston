@@ -34,7 +34,11 @@
 #include <math.h>
 #include <cairo.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <linux/input.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <libgen.h>
 #include <ctype.h>
 #include <time.h>
@@ -108,6 +112,7 @@ struct panel {
 	struct widget *widget;
 	struct wl_list launcher_list;
 	struct panel_clock *clock;
+	struct panel_netstatus *netstatus;
 	int painted;
 	enum weston_desktop_shell_panel_position panel_position;
 	enum clock_format clock_format;
@@ -158,6 +163,14 @@ struct panel_clock {
 	struct toytimer timer;
 	char *format_string;
 	time_t refresh_timer;
+};
+
+struct panel_netstatus {
+	struct widget *widget;
+	struct panel *panel;
+	struct toytimer timer;
+	time_t refresh_timer;
+	int online;
 };
 
 struct unlock_dialog {
@@ -214,6 +227,32 @@ check_desktop_ready(struct window *window)
 }
 
 static void
+panel_rounded_rect(cairo_t *cr, double x, double y,
+		   double width, double height, double radius)
+{
+	double x2 = x + width;
+	double y2 = y + height;
+
+	if (width <= 0 || height <= 0)
+		return;
+	if (radius > width / 2.0)
+		radius = width / 2.0;
+	if (radius > height / 2.0)
+		radius = height / 2.0;
+
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, x2 - radius, y + radius, radius,
+		  -M_PI / 2.0, 0.0);
+	cairo_arc(cr, x2 - radius, y2 - radius, radius,
+		  0.0, M_PI / 2.0);
+	cairo_arc(cr, x + radius, y2 - radius, radius,
+		  M_PI / 2.0, M_PI);
+	cairo_arc(cr, x + radius, y + radius, radius,
+		  M_PI, M_PI * 1.5);
+	cairo_close_path(cr);
+}
+
+static void
 panel_launcher_activate(struct panel_launcher *widget)
 {
 	pid_t pid;
@@ -242,11 +281,27 @@ panel_launcher_redraw_handler(struct widget *widget, void *data)
 {
 	struct panel_launcher *launcher = data;
 	struct rectangle allocation;
+	struct rectangle tile;
 	cairo_t *cr;
 
 	cr = widget_cairo_create(launcher->panel->widget);
 
 	widget_get_allocation(widget, &allocation);
+	tile = allocation;
+	tile.x += 3;
+	tile.y += 3;
+	tile.width -= 6;
+	tile.height -= 6;
+	if (launcher->pressed) {
+		cairo_set_source_rgba(cr, 0.18, 0.50, 0.78, 0.72);
+	} else if (launcher->focused) {
+		cairo_set_source_rgba(cr, 0.34, 0.67, 0.92, 0.42);
+	} else {
+		cairo_set_source_rgba(cr, 0.05, 0.10, 0.14, 0.20);
+	}
+	panel_rounded_rect(cr, tile.x, tile.y, tile.width, tile.height, 4);
+	cairo_fill(cr);
+
 	allocation.x += allocation.width / 2 -
 		cairo_image_surface_get_width(launcher->icon) / 2;
 	if (allocation.width > allocation.height)
@@ -332,6 +387,7 @@ panel_launcher_leave_handler(struct widget *widget,
 	struct panel_launcher *launcher = data;
 
 	launcher->focused = 0;
+	launcher->pressed = 0;
 	widget_destroy_tooltip(widget);
 	widget_schedule_redraw(widget);
 }
@@ -345,6 +401,7 @@ panel_launcher_button_handler(struct widget *widget,
 	struct panel_launcher *launcher;
 
 	launcher = widget_get_user_data(widget);
+	launcher->pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
 	widget_schedule_redraw(widget);
 	if (state == WL_POINTER_BUTTON_STATE_RELEASED)
 		panel_launcher_activate(launcher);
@@ -360,6 +417,7 @@ panel_launcher_touch_down_handler(struct widget *widget, struct input *input,
 
 	launcher = widget_get_user_data(widget);
 	launcher->focused = 1;
+	launcher->pressed = 1;
 	widget_schedule_redraw(widget);
 }
 
@@ -372,6 +430,7 @@ panel_launcher_touch_up_handler(struct widget *widget, struct input *input,
 
 	launcher = widget_get_user_data(widget);
 	launcher->focused = 0;
+	launcher->pressed = 0;
 	widget_schedule_redraw(widget);
 	panel_launcher_activate(launcher);
 }
@@ -385,6 +444,7 @@ panel_launcher_tablet_tool_proximity_in_handler(struct widget *widget,
 
 	launcher = widget_get_user_data(widget);
 	launcher->focused = 1;
+	launcher->pressed = 0;
 	widget_schedule_redraw(widget);
 }
 
@@ -396,6 +456,7 @@ panel_launcher_tablet_tool_proximity_out_handler(struct widget *widget,
 
 	launcher = widget_get_user_data(widget);
 	launcher->focused = 0;
+	launcher->pressed = 0;
 	widget_schedule_redraw(widget);
 }
 
@@ -427,6 +488,102 @@ panel_launcher_tablet_tool_button_handler(struct widget *widget,
 }
 
 static int clock_timer_reset(struct panel_clock *clock);
+static int netstatus_timer_reset(struct panel_netstatus *netstatus);
+
+static int
+network_status_online(void)
+{
+	static const char *names[] = { "en0", "en1", "eth0" };
+	int fd;
+	size_t i;
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0)
+		return 0;
+
+	for (i = 0; i < ARRAY_LENGTH(names); i++) {
+		struct ifreq ifr;
+		struct sockaddr_in *sin;
+		int flags;
+
+		memset(&ifr, 0, sizeof ifr);
+		snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", names[i]);
+		if (ioctl(fd, SIOCGIFFLAGS, &ifr) != 0)
+			continue;
+		flags = ifr.ifr_flags;
+		if ((flags & IFF_UP) == 0 || (flags & IFF_RUNNING) == 0)
+			continue;
+
+		memset(&ifr, 0, sizeof ifr);
+		snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", names[i]);
+		if (ioctl(fd, SIOCGIFADDR, &ifr) != 0)
+			continue;
+		sin = (struct sockaddr_in *)&ifr.ifr_addr;
+		if (sin->sin_family == AF_INET &&
+		    sin->sin_addr.s_addr != INADDR_ANY) {
+			close(fd);
+			return 1;
+		}
+	}
+
+	close(fd);
+	return 0;
+}
+
+static void
+netstatus_func(struct toytimer *tt)
+{
+	struct panel_netstatus *netstatus =
+		container_of(tt, struct panel_netstatus, timer);
+	int online = network_status_online();
+
+	if (online != netstatus->online) {
+		netstatus->online = online;
+		widget_schedule_redraw(netstatus->widget);
+	}
+	netstatus_timer_reset(netstatus);
+}
+
+static void
+panel_netstatus_redraw_handler(struct widget *widget, void *data)
+{
+	struct panel_netstatus *netstatus = data;
+	struct rectangle allocation;
+	cairo_t *cr;
+	double cx, cy;
+
+	widget_get_allocation(widget, &allocation);
+	if (allocation.width == 0)
+		return;
+
+	cr = widget_cairo_create(netstatus->panel->widget);
+	cx = allocation.x + allocation.width / 2.0;
+	cy = allocation.y + allocation.height / 2.0 + 5.0;
+
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	cairo_set_line_width(cr, 2.4);
+	if (netstatus->online)
+		cairo_set_source_rgba(cr, 0.15, 0.95, 0.55, 0.95);
+	else
+		cairo_set_source_rgba(cr, 0.65, 0.72, 0.76, 0.70);
+	cairo_arc(cr, cx, cy, 12, M_PI * 1.18, M_PI * 1.82);
+	cairo_stroke(cr);
+	cairo_arc(cr, cx, cy, 8, M_PI * 1.22, M_PI * 1.78);
+	cairo_stroke(cr);
+	cairo_arc(cr, cx, cy, 4, M_PI * 1.30, M_PI * 1.70);
+	cairo_stroke(cr);
+	cairo_arc(cr, cx, cy + 1, 2.2, 0, M_PI * 2.0);
+	cairo_fill(cr);
+
+	if (!netstatus->online) {
+		cairo_set_source_rgba(cr, 0.92, 0.28, 0.28, 0.95);
+		cairo_set_line_width(cr, 2.0);
+		cairo_move_to(cr, cx - 9, cy - 13);
+		cairo_line_to(cr, cx + 9, cy + 3);
+		cairo_stroke(cr);
+	}
+	cairo_destroy(cr);
+}
 
 static void
 clock_func(struct toytimer *tt)
@@ -504,6 +661,27 @@ panel_destroy_clock(struct panel_clock *clock)
 	free(clock);
 }
 
+static int
+netstatus_timer_reset(struct panel_netstatus *netstatus)
+{
+	struct itimerspec its;
+
+	its.it_interval.tv_sec = 0;
+	its.it_interval.tv_nsec = 0;
+	its.it_value.tv_sec = netstatus->refresh_timer;
+	its.it_value.tv_nsec = 0;
+	toytimer_arm(&netstatus->timer, &its);
+	return 0;
+}
+
+static void
+panel_destroy_netstatus(struct panel_netstatus *netstatus)
+{
+	widget_destroy(netstatus->widget);
+	toytimer_fini(&netstatus->timer);
+	free(netstatus);
+}
+
 static void
 panel_add_clock(struct panel *panel)
 {
@@ -543,6 +721,26 @@ panel_add_clock(struct panel *panel)
 }
 
 static void
+panel_add_netstatus(struct panel *panel)
+{
+	struct panel_netstatus *netstatus;
+
+	netstatus = xzalloc(sizeof *netstatus);
+	netstatus->panel = panel;
+	netstatus->refresh_timer = 3;
+	netstatus->online = network_status_online();
+	panel->netstatus = netstatus;
+
+	toytimer_init(&netstatus->timer, CLOCK_MONOTONIC,
+		      window_get_display(panel->window), netstatus_func);
+	netstatus_timer_reset(netstatus);
+
+	netstatus->widget = widget_add_widget(panel->widget, netstatus);
+	widget_set_redraw_handler(netstatus->widget,
+				  panel_netstatus_redraw_handler);
+}
+
+static void
 panel_resize_handler(struct widget *widget,
 		     int32_t width, int32_t height, void *data)
 {
@@ -552,6 +750,7 @@ panel_resize_handler(struct widget *widget,
 	int y = 0;
 	int w = height > width ? width : height;
 	int h = w;
+	int net_w = w;
 	int horizontal = panel->panel_position == WESTON_DESKTOP_SHELL_PANEL_POSITION_TOP || panel->panel_position == WESTON_DESKTOP_SHELL_PANEL_POSITION_BOTTOM;
 	int first_pad_h = horizontal ? 0 : DEFAULT_SPACING / 2;
 	int first_pad_w = horizontal ? DEFAULT_SPACING / 2 : 0;
@@ -572,13 +771,23 @@ panel_resize_handler(struct widget *widget,
 		w = 150;
 
 	if (horizontal)
-		x = width - w;
+		x = width - w - net_w;
 	else
 		y = height - (h = DEFAULT_SPACING * 3);
 
 	if (panel->clock)
 		widget_set_allocation(panel->clock->widget,
 				      x, y, w + 1, h + 1);
+	if (panel->netstatus) {
+		if (horizontal)
+			widget_set_allocation(panel->netstatus->widget,
+					      width - net_w, 0, net_w + 1,
+					      height + 1);
+		else
+			widget_set_allocation(panel->netstatus->widget,
+					      0, height - net_w, width + 1,
+					      net_w + 1);
+	}
 }
 
 static void
@@ -652,6 +861,8 @@ panel_destroy(struct panel *panel)
 
 	if (panel->clock)
 		panel_destroy_clock(panel->clock);
+	if (panel->netstatus)
+		panel_destroy_netstatus(panel->netstatus);
 
 	wl_list_for_each_safe(launcher, tmp, &panel->launcher_list, link)
 		panel_destroy_launcher(launcher);
@@ -686,6 +897,7 @@ panel_create(struct desktop *desktop, struct output *output)
 	panel->clock_format = desktop->clock_format;
 	if (panel->clock_format != CLOCK_FORMAT_NONE)
 		panel_add_clock(panel);
+	panel_add_netstatus(panel);
 
 	s = weston_config_get_section(desktop->config, "shell", NULL, NULL);
 	weston_config_section_get_color(s, "panel-color",
@@ -697,40 +909,57 @@ panel_create(struct desktop *desktop, struct output *output)
 }
 
 static cairo_surface_t *
-load_icon_or_fallback(const char *icon)
+create_fallback_launcher_icon(void)
 {
-	cairo_surface_t *surface = cairo_image_surface_create_from_png(icon);
-	cairo_status_t status;
+	cairo_surface_t *surface;
 	cairo_t *cr;
 
-	status = cairo_surface_status(surface);
-	if (status == CAIRO_STATUS_SUCCESS)
-		return surface;
-
-	cairo_surface_destroy(surface);
-	fprintf(stderr, "ERROR loading icon from file '%s', error: '%s'\n",
-		icon, cairo_status_to_string(status));
-
-	/* draw fallback icon */
 	surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
-					     20, 20);
+					     24, 24);
 	cr = cairo_create(surface);
 
-	cairo_set_source_rgba(cr, 0.8, 0.8, 0.8, 1);
-	cairo_paint(cr);
+	cairo_set_source_rgba(cr, 0.08, 0.16, 0.22, 1);
+	panel_rounded_rect(cr, 1, 2, 22, 18, 4);
+	cairo_fill(cr);
 
-	cairo_set_source_rgba(cr, 0, 0, 0, 1);
+	cairo_set_source_rgba(cr, 0.45, 0.78, 1.0, 1);
+	cairo_set_line_width(cr, 2);
 	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-	cairo_rectangle(cr, 0, 0, 20, 20);
-	cairo_move_to(cr, 4, 4);
-	cairo_line_to(cr, 16, 16);
-	cairo_move_to(cr, 4, 16);
-	cairo_line_to(cr, 16, 4);
+	cairo_move_to(cr, 6, 7);
+	cairo_line_to(cr, 11, 11);
+	cairo_line_to(cr, 6, 15);
+	cairo_stroke(cr);
+
+	cairo_set_source_rgba(cr, 0.85, 0.95, 1.0, 0.9);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	cairo_move_to(cr, 13, 15);
+	cairo_line_to(cr, 18, 15);
 	cairo_stroke(cr);
 
 	cairo_destroy(cr);
 
 	return surface;
+}
+
+static cairo_surface_t *
+load_icon_or_fallback(const char *icon)
+{
+	cairo_surface_t *surface;
+	cairo_status_t status;
+
+	if (!icon)
+		return create_fallback_launcher_icon();
+
+	surface = cairo_image_surface_create_from_png(icon);
+	status = cairo_surface_status(surface);
+	if (status == CAIRO_STATUS_SUCCESS)
+		return surface;
+
+	cairo_surface_destroy(surface);
+	fprintf(stderr, "warning: loading icon from file '%s' failed: '%s'\n",
+		icon, cairo_status_to_string(status));
+
+	return create_fallback_launcher_icon();
 }
 
 static void
@@ -1544,11 +1773,12 @@ panel_add_launchers(struct panel *panel, struct desktop *desktop)
 
 		weston_config_section_get_string(s, "icon", &icon, NULL);
 		weston_config_section_get_string(s, "path", &path, NULL);
-		weston_config_section_get_string(s, "displayname", &displayname, NULL);
-		if (displayname == NULL)
+		weston_config_section_get_string(s, "displayname",
+						 &displayname, NULL);
+		if (displayname == NULL && path != NULL)
 			displayname = xstrdup(basename(path));
 
-		if (icon != NULL && path != NULL) {
+		if (path != NULL) {
 			panel_add_launcher(panel, icon, path, displayname);
 			count++;
 		} else {
@@ -1561,14 +1791,11 @@ panel_add_launchers(struct panel *panel, struct desktop *desktop)
 	}
 
 	if (count == 0) {
-		char *name = file_name_with_datadir("terminal.png");
-
 		/* add default launcher */
 		panel_add_launcher(panel,
-				   name,
+				   NULL,
 				   BINDIR "/weston-terminal",
 				   "Terminal");
-		free(name);
 	}
 }
 

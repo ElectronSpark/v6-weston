@@ -129,6 +129,54 @@ frame_button_create_from_surface(struct frame *frame, cairo_surface_t *icon,
 	return button;
 }
 
+static cairo_surface_t *
+frame_button_create_fallback_icon(enum frame_status status_effect)
+{
+	cairo_surface_t *icon;
+	cairo_t *cr;
+
+	icon = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 16, 16);
+	if (cairo_surface_status(icon) != CAIRO_STATUS_SUCCESS)
+		return icon;
+
+	cr = cairo_create(icon);
+	if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+		cairo_destroy(cr);
+		return icon;
+	}
+
+	cairo_set_line_width(cr, 2.0);
+	cairo_set_source_rgb(cr, 0.12, 0.12, 0.12);
+
+	switch (status_effect) {
+	case FRAME_STATUS_CLOSE:
+		cairo_move_to(cr, 4, 4);
+		cairo_line_to(cr, 12, 12);
+		cairo_move_to(cr, 12, 4);
+		cairo_line_to(cr, 4, 12);
+		cairo_stroke(cr);
+		break;
+	case FRAME_STATUS_MAXIMIZE:
+		cairo_rectangle(cr, 4, 4, 8, 8);
+		cairo_stroke(cr);
+		break;
+	case FRAME_STATUS_MINIMIZE:
+		cairo_move_to(cr, 4, 11);
+		cairo_line_to(cr, 12, 11);
+		cairo_stroke(cr);
+		break;
+	default:
+		cairo_rectangle(cr, 4, 4, 8, 8);
+		cairo_rectangle(cr, 4, 4, 8, 3);
+		cairo_fill_preserve(cr);
+		cairo_stroke(cr);
+		break;
+	}
+
+	cairo_destroy(cr);
+	return icon;
+}
+
 static struct frame_button *
 frame_button_create(struct frame *frame, const char *icon_name,
                     enum frame_status status_effect,
@@ -138,8 +186,12 @@ frame_button_create(struct frame *frame, const char *icon_name,
 	cairo_surface_t *icon;
 
 	icon = cairo_image_surface_create_from_png(icon_name);
-	if (cairo_surface_status(icon) != CAIRO_STATUS_SUCCESS)
-		goto error;
+	if (cairo_surface_status(icon) != CAIRO_STATUS_SUCCESS) {
+		cairo_surface_destroy(icon);
+		icon = frame_button_create_fallback_icon(status_effect);
+		if (cairo_surface_status(icon) != CAIRO_STATUS_SUCCESS)
+			goto error;
+	}
 
 	button = frame_button_create_from_surface(frame, icon, status_effect,
 	                                          flags);
